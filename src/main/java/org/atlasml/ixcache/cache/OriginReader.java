@@ -14,4 +14,9 @@ public interface OriginReader {
      * remaining. Implementations split requests that exceed protocol limits.
      */
     CompletableFuture<List<ByteBuffer>> readv(List<Range> ranges);
+
+    /** Where the data comes from, for log messages. */
+    default String describe() {
+        return "origin";
+    }
 }

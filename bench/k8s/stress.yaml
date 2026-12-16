@@ -19,8 +19,8 @@ metadata:
     ixbench/run: "__RUN__"
 spec:
   completionMode: Indexed
-  completions: 8
-  parallelism: 8
+  completions: 16
+  parallelism: 16
   backoffLimit: 0
   ttlSecondsAfterFinished: 604800
   template:
@@ -66,14 +66,14 @@ spec:
             # For --mode=cold instead:
             # - --count=8000
             # - --seed=__SEED__
-            # - --cold-for=xc-af-new-1,xc-af-new-2,xc-af-new-3
+            # - --cold-for=xc-af-new-1,xc-af-new-2,xc-af-new-3,xc-af-new-4
           env:
             - name: NPODS # = completions
-              value: "8"
+              value: "16"
             # Caches under test, host:port, comma-separated. Streams are spread
             # evenly over them.
             - name: ENDPOINTS
-              value: "c111.af.uchicago.edu:1094,c112.af.uchicago.edu:1094,c113.af.uchicago.edu:1094"
+              value: "c111.af.uchicago.edu:1094,c112.af.uchicago.edu:1094,c113.af.uchicago.edu:1094,c114.af.uchicago.edu:1094"
             - name: POD_IP
               valueFrom:
                 fieldRef:
@@ -86,5 +86,5 @@ spec:
           # CPU too: if per-pod rates in the report flatten while ixcache has
           # headroom, add pods (or CPU) rather than streams.
           resources:
-            requests: { cpu: "4", memory: 2Gi }
-            limits: { memory: 4Gi }
+            requests: { cpu: "4", memory: 4Gi }
+            limits: { memory: 8Gi }

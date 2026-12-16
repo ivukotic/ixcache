@@ -22,7 +22,8 @@ import org.slf4j.LoggerFactory;
  * @param highWatermark   fraction of capacity that starts eviction
  * @param lowWatermark    fraction of capacity eviction stops at
  * @param blockSize       block size for newly created entries
- * @param maxRequestBytes largest single range sent to the origin
+ * @param maxRequestBytes most bytes asked for in one origin request; a larger miss becomes
+ *                        several requests, each cached as soon as it arrives
  * @param flushInterval   how often dirty metadata is written
  * @param closeTimeout    how long closing a file waits for outstanding fetches
  */
@@ -125,7 +126,7 @@ public record CacheConfig(
 
     public static CacheConfig defaults(Path root, long capacityBytes) {
         return new CacheConfig(root, capacityBytes, 0.95, 0.90, DEFAULT_BLOCK_SIZE,
-                8 * 1024 * 1024, Duration.ofSeconds(30), Duration.ofSeconds(60));
+                2 * 1024 * 1024, Duration.ofSeconds(30), Duration.ofSeconds(60));
     }
 
     public CacheConfig withBlockSize(int bs) {

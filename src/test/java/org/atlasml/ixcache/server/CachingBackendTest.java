@@ -2,6 +2,7 @@ package org.atlasml.ixcache.server;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -17,11 +18,13 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.atlasml.ixcache.cache.CacheConfig;
 import org.atlasml.ixcache.cache.MultiCache;
@@ -168,6 +171,46 @@ class CachingBackendTest {
         ExecutionException e = assertThrows(ExecutionException.class,
                 () -> client.open(via(originA, "/missing.bin"), "").get(30, TimeUnit.SECONDS));
         assertEquals(XrootdProtocol.kXR_NotFound, ((XrootdException) unwrap(e)).getError());
+    }
+
+    @Test
+    void originFileStaysOpenUntilItsReadsFinish() throws Exception {
+        CompletableFuture<List<ByteBuffer>> reply = new CompletableFuture<>();
+        AtomicBoolean originClosed = new AtomicBoolean();
+        Backend origin = new Backend() {
+            @Override
+            public CompletableFuture<OpenFile> open(String path, String opaque) {
+                return CompletableFuture.completedFuture(new OpenFile() {
+                    @Override
+                    public FileInfo info() {
+                        return new FileInfo(1000, 0);
+                    }
+
+                    @Override
+                    public CompletableFuture<List<ByteBuffer>> readv(List<Range> ranges) {
+                        return reply;
+                    }
+
+                    @Override
+                    public void close() {
+                        originClosed.set(true);
+                    }
+                });
+            }
+
+            @Override
+            public CompletableFuture<FileInfo> stat(String path, String opaque) {
+                return CompletableFuture.completedFuture(new FileInfo(1000, 0));
+            }
+        };
+        OpenFile f = new CachingBackend(cache, origin, io).open("/root://o:1094//slow.bin", "")
+                .get(30, TimeUnit.SECONDS);
+        CompletableFuture<List<ByteBuffer>> read = f.readv(List.of(new Range(0, 1000)));
+        f.close();
+        assertFalse(originClosed.get());
+        reply.complete(List.of(ByteBuffer.wrap(content, 0, 1000).slice()));
+        assertEquals(1000, read.get(30, TimeUnit.SECONDS).get(0).remaining());
+        assertTrue(originClosed.get());
     }
 
     private void check(OpenFile f, List<Range> ranges) throws Exception {

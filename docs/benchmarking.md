@@ -54,7 +54,9 @@ The image `ivukotic/ixcache-bench` is built and pushed by
    anti-affinity), and stress pods prefer separate nodes.
 
 `launch.sh` and `collect.sh` need `bash` and `kubectl`; `collect.sh` also runs
-`ixbench.py report` with a local Python 3 (standard library only).
+`ixbench.py report` with a local Python 3 (standard library only). On Windows,
+use `launch.ps1` and `collect.ps1` instead, with the same arguments (PowerShell
+7.4+, e.g. `bench\k8s\launch.ps1 coldhot`).
 
 ## 1. Cold and hot reads
 

@@ -4,6 +4,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Comparator;
@@ -56,7 +57,10 @@ public final class Cache implements Closeable {
         final AtomicLong bytes = new AtomicLong();
         long lastAccess;
         int refs;
+        /** Counts last-reference releases, so only the latest one closes the file. */
+        long releases;
         CachedFile file;
+        /** Set while the file is being closed; until then a new open takes the file over. */
         CompletableFuture<Void> closing;
 
         Entry(CacheKey key, Path data, Path meta, long fileSize, long lastAccess) {
@@ -148,22 +152,35 @@ public final class Cache implements Closeable {
         }
     }
 
-    /** Called by {@link CacheHandle#close()}. */
+    /**
+     * Called by {@link CacheHandle#close()}. After the last reference goes, the
+     * file stays open until its outstanding fetches finish (or time out), and
+     * closes then unless it has been opened again: a client that reconnects joins
+     * the fetches it was waiting for.
+     */
     void release(Object token) {
         Entry e = (Entry) token;
         CachedFile f;
-        CompletableFuture<Void> closing;
+        long release;
         synchronized (this) {
-            if (--e.refs > 0) {
-                return;
+            if (--e.refs > 0 || closed) {
+                return; // in use, or close() closes it
             }
             f = e.file;
-            closing = new CompletableFuture<>();
-            e.closing = closing;
+            release = ++e.releases;
         }
         Runnable close = () -> {
+            f.awaitIdle(cfg.closeTimeout());
+            CompletableFuture<Void> closing;
+            synchronized (this) {
+                if (closed || e.refs > 0 || e.releases != release) {
+                    return;
+                }
+                closing = new CompletableFuture<>();
+                e.closing = closing;
+            }
             try {
-                f.close(cfg.closeTimeout());
+                f.close(Duration.ZERO);
             } catch (IOException ex) {
                 log.warn("closing {} failed: {}", e.key.id(), ex.toString());
             } finally {

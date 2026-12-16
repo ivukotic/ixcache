@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -147,15 +148,91 @@ class CacheTest {
     }
 
     @Test
-    void largeRunsAreSplitAtMaxRequestSize() throws Exception {
+    void largeMissesBecomeSeveralRequests() throws Exception {
         Cache c = open(cfg().withMaxRequestBytes(4 * BS));
         FakeOrigin origin = new FakeOrigin(100 * MB);
         try (CacheHandle h = c.acquire(new CacheKey("k"), "root://o//f", origin.size)) {
             ReadResult r = h.read(0, 10 * BS, origin).join();
             assertData(0, 10 * BS, r.data().get(0));
-            assertEquals(List.of(List.of(new Range(0, 4 * BS), new Range(4L * BS, 4 * BS),
-                    new Range(8L * BS, 2 * BS))), origin.requests);
+            assertEquals(List.of(List.of(new Range(0, 4 * BS)), List.of(new Range(4L * BS, 4 * BS)),
+                    List.of(new Range(8L * BS, 2 * BS))), origin.requests);
         }
+    }
+
+    /** An origin whose replies the test sends itself, one request at a time. */
+    static final class ManualOrigin implements OriginReader {
+        final List<List<Range>> requests = new ArrayList<>();
+        final List<CompletableFuture<List<ByteBuffer>>> replies = new ArrayList<>();
+
+        @Override
+        public synchronized CompletableFuture<List<ByteBuffer>> readv(List<Range> ranges) {
+            requests.add(ranges);
+            replies.add(new CompletableFuture<>());
+            return replies.get(replies.size() - 1);
+        }
+
+        void answer(int i) {
+            replies.get(i).complete(requests.get(i).stream()
+                    .map(r -> FakeOrigin.expected(r.offset(), r.length())).toList());
+        }
+    }
+
+    @Test
+    void retryAfterStalledReadFetchesOnlyWhatIsMissing() throws Exception {
+        CacheConfig d = cfg();
+        Cache c = open(new CacheConfig(root, d.capacityBytes(), d.highWatermark(), d.lowWatermark(), BS, 4 * BS,
+                d.flushInterval(), java.time.Duration.ofMillis(200)));
+        CacheKey key = new CacheKey("k");
+        ManualOrigin stalled = new ManualOrigin();
+        CacheHandle first = c.acquire(key, "root://o//f", 100 * MB);
+        first.read(0, 10 * BS, stalled);
+        assertEquals(3, stalled.requests.size());
+        stalled.answer(1); // the other two never arrive
+        awaitPublished(c, 4L * BS);
+        first.close();
+        Thread.sleep(1000); // past the close timeout: the stalled fetches are given up
+
+        FakeOrigin origin = new FakeOrigin(100 * MB);
+        try (CacheHandle h = c.acquire(key, "root://o//f", origin.size)) {
+            ReadResult r = h.read(0, 10 * BS, origin).join();
+            assertData(0, 10 * BS, r.data().get(0));
+            assertEquals(4L * BS, r.bytesHit());
+            assertEquals(6L * BS, origin.bytesRequested());
+        }
+    }
+
+    @Test
+    void reopenJoinsFetchesOutstandingFromBeforeTheClose() throws Exception {
+        Cache c = open(cfg());
+        CacheKey key = new CacheKey("k");
+        ManualOrigin origin = new ManualOrigin();
+        CacheHandle first = c.acquire(key, "root://o//f", 100 * MB);
+        CompletableFuture<ReadResult> abandoned = first.read(0, BS, origin);
+        first.close();
+
+        // Does not wait for the close timeout (60 s).
+        CacheHandle second = CompletableFuture.supplyAsync(() -> {
+            try {
+                return c.acquire(key, "root://o//f", 100 * MB);
+            } catch (IOException e) {
+                throw new CompletionException(e);
+            }
+        }).get(5, TimeUnit.SECONDS);
+        CompletableFuture<ReadResult> retry = second.read(0, BS, origin);
+        assertEquals(1, origin.requests.size());
+        origin.answer(0);
+        release(abandoned.join());
+        assertData(0, BS, retry.join().data().get(0));
+        awaitPublished(c, BS);
+
+        // The first close finds the file in use again and must leave it open.
+        Thread.sleep(200);
+        ReadResult r = second.read(0, BS, origin).get(5, TimeUnit.SECONDS);
+        assertEquals(BS, r.bytesHit());
+        release(r);
+        second.close();
+        c.close();
+        assertEquals(BS, open(cfg()).usedBytes());
     }
 
     @Test

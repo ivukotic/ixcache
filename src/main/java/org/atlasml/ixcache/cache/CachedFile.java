@@ -13,6 +13,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.stream.Collectors;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
@@ -50,7 +51,7 @@ final class CachedFile {
     private final String originUrl;
     private final long fileSize;
     private final int blockSize;
-    private final int maxRunBlocks;
+    private final int maxRequestBlocks;
     private final FileChannel data;
     private final Executor io;
     private final WriteBudget writes;
@@ -59,10 +60,14 @@ final class CachedFile {
     private final Object lock = new Object();
     private final Object flushLock = new Object();
     private final BitSet present; // guarded by lock
-    private final Map<Integer, CompletableFuture<ByteBuffer>> inflight = new HashMap<>(); // guarded by lock
+    private final Map<Integer, Inflight> inflight = new HashMap<>(); // guarded by lock
     private long lastAccess; // guarded by lock
     private boolean dirty; // guarded by lock
     private boolean closed; // guarded by lock
+
+    /** A block being fetched or written; {@code data} completes when the origin has delivered it. */
+    private record Inflight(CompletableFuture<ByteBuffer> data, String origin, long startedNanos) {
+    }
 
     private CachedFile(Path dataPath, Path metaPath, FileMeta meta, int maxRequestBytes,
             Executor io, WriteBudget writes, LongConsumer onPublished) throws IOException {
@@ -71,7 +76,7 @@ final class CachedFile {
         this.originUrl = meta.originUrl();
         this.fileSize = meta.fileSize();
         this.blockSize = meta.blockSize();
-        this.maxRunBlocks = Math.max(1, maxRequestBytes / blockSize);
+        this.maxRequestBlocks = Math.max(1, maxRequestBytes / blockSize);
         this.present = (BitSet) meta.present().clone();
         this.lastAccess = meta.lastAccess();
         this.io = io;
@@ -134,6 +139,8 @@ final class CachedFile {
         BitSet hit = new BitSet();
         Map<Integer, CompletableFuture<ByteBuffer>> pending = new HashMap<>();
         List<Integer> toFetch = new ArrayList<>();
+        String source = origin.describe();
+        long now = System.nanoTime();
         synchronized (lock) {
             if (closed) {
                 return CompletableFuture.failedFuture(new IOException("cache file closed: " + key));
@@ -143,13 +150,13 @@ final class CachedFile {
                     hit.set(b);
                     continue;
                 }
-                CompletableFuture<ByteBuffer> f = inflight.get(b);
+                Inflight f = inflight.get(b);
                 if (f == null) {
-                    f = new CompletableFuture<>();
+                    f = new Inflight(new CompletableFuture<>(), source, now);
                     inflight.put(b, f);
                     toFetch.add(b);
                 }
-                pending.put(b, f);
+                pending.put(b, f.data());
             }
         }
 
@@ -184,16 +191,28 @@ final class CachedFile {
                 });
     }
 
-    /** Requests the blocks in {@code toFetch} (ascending) from the origin. Returns bytes requested. */
+    /**
+     * Requests the blocks in {@code toFetch} (ascending) from the origin, in
+     * independent requests of limited size: what has arrived is cached even if the
+     * rest is slow or fails, so a client that gives up and retries makes progress.
+     * Returns bytes requested.
+     */
     private long fetch(List<Integer> toFetch, Map<Integer, CompletableFuture<ByteBuffer>> futures,
             OriginReader origin) {
-        if (toFetch.isEmpty()) {
-            return 0;
+        long total = 0;
+        for (int i = 0; i < toFetch.size(); i += maxRequestBlocks) {
+            total += request(toFetch.subList(i, Math.min(i + maxRequestBlocks, toFetch.size())), futures, origin);
         }
+        return total;
+    }
+
+    /** Sends one origin request for {@code blocks}. Returns bytes requested. */
+    private long request(List<Integer> blocks, Map<Integer, CompletableFuture<ByteBuffer>> futures,
+            OriginReader origin) {
         List<int[]> runs = new ArrayList<>(); // {firstBlock, blockCount}
-        for (int b : toFetch) {
+        for (int b : blocks) {
             int[] last = runs.isEmpty() ? null : runs.get(runs.size() - 1);
-            if (last != null && last[0] + last[1] == b && last[1] < maxRunBlocks) {
+            if (last != null && last[0] + last[1] == b) {
                 last[1]++;
             } else {
                 runs.add(new int[] {b, 1});
@@ -219,7 +238,7 @@ final class CachedFile {
                         + runs.size() + " ranges");
             }
             if (err != null) {
-                fail(toFetch, futures, unwrap(err));
+                fail(blocks, futures, unwrap(err));
                 return;
             }
             for (int k = 0; k < runs.size(); k++) {
@@ -227,8 +246,7 @@ final class CachedFile {
                 Range r = requests.get(k);
                 ByteBuffer buf = bufs.get(k);
                 if (buf.remaining() != r.length()) {
-                    List<Integer> blocks = blocksOf(run);
-                    fail(blocks, futures, new EOFException("origin returned " + buf.remaining()
+                    fail(blocksOf(run), futures, new EOFException("origin returned " + buf.remaining()
                             + " bytes for " + r + " of " + originUrl));
                     continue;
                 }
@@ -395,16 +413,14 @@ final class CachedFile {
         }
     }
 
-    /** Waits up to {@code timeout} for outstanding fetches, then flushes and closes. */
-    void close(Duration timeout) throws IOException {
+    /** Waits up to {@code timeout} for outstanding fetches and disk writes. The file stays usable. */
+    void awaitIdle(Duration timeout) {
         synchronized (lock) {
-            closed = true;
             long deadline = System.nanoTime() + timeout.toNanos();
             boolean interrupted = false;
             while (!inflight.isEmpty()) {
                 long remainingMs = (deadline - System.nanoTime()) / 1_000_000;
                 if (remainingMs <= 0) {
-                    log.warn("closing {} with {} blocks still in flight", key, inflight.size());
                     break;
                 }
                 try {
@@ -417,11 +433,39 @@ final class CachedFile {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    /** Refuses new reads, waits up to {@code timeout} for outstanding fetches, then flushes and closes. */
+    void close(Duration timeout) throws IOException {
+        synchronized (lock) {
+            closed = true;
+        }
+        awaitIdle(timeout);
+        synchronized (lock) {
+            if (!inflight.isEmpty()) {
+                log.warn("closing {} with {} blocks still in flight: {}", key, inflight.size(), describeInflight());
+            }
+        }
         try {
             flush();
         } finally {
             data.close();
         }
+    }
+
+    /** What the in-flight blocks are waiting for. Call with {@code lock} held. */
+    private String describeInflight() {
+        List<Inflight> waiting = inflight.values().stream().filter(f -> !f.data().isDone()).toList();
+        int unwritten = inflight.size() - waiting.size();
+        if (waiting.isEmpty()) {
+            return unwritten + " not yet written to disk";
+        }
+        long now = System.nanoTime();
+        long oldest = waiting.stream().mapToLong(f -> now - f.startedNanos()).max().orElse(0);
+        String origins = waiting.stream().map(Inflight::origin).distinct().sorted()
+                .collect(Collectors.joining(", "));
+        return waiting.size() + " not received from " + origins + " after up to " + oldest / 1_000_000_000
+                + "s, " + unwritten + " not yet written to disk";
     }
 
     private Range runRange(int[] run) {

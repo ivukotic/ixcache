@@ -81,7 +81,7 @@ spec:
           env:
             # The cache under test, host:port (comma-separated: files alternate).
             - name: ENDPOINTS
-              value: "c111.af.uchicago.edu:1094,c112.af.uchicago.edu:1094,c113.af.uchicago.edu:1094"
+              value: "c111.af.uchicago.edu:1094,c112.af.uchicago.edu:1094,c113.af.uchicago.edu:1094,c114.af.uchicago.edu:1094"
             - name: X509_USER_PROXY
               value: /etc/proxy/x509up
             - name: POD_IP

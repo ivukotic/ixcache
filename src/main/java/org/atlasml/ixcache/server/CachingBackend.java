@@ -16,6 +16,7 @@ import io.netty.buffer.ByteBufUtil;
 import org.atlasml.ixcache.cache.CacheHandle;
 import org.atlasml.ixcache.cache.CacheKey;
 import org.atlasml.ixcache.cache.MultiCache;
+import org.atlasml.ixcache.cache.OriginReader;
 import org.atlasml.ixcache.cache.Range;
 import org.atlasml.ixcache.path.RequestPath;
 import org.slf4j.Logger;
@@ -63,12 +64,12 @@ public final class CachingBackend implements Backend {
         if (known.isPresent()) {
             long size = known.getAsLong();
             return CompletableFuture.supplyAsync(() -> acquire(key, rp, size), blocking)
-                    .thenApply(h -> new CachedOpenFile(key, h, new FileInfo(size, 0), openOrigin, null));
+                    .thenApply(h -> new CachedOpenFile(key, rp.originUrl(), h, new FileInfo(size, 0), openOrigin, null));
         }
         return openOrigin.get().thenApplyAsync(of -> {
             try {
                 CacheHandle h = acquire(key, rp, of.info().size());
-                return new CachedOpenFile(key, h, of.info(), openOrigin, of);
+                return new CachedOpenFile(key, rp.originUrl(), h, of.info(), openOrigin, of);
             } catch (RuntimeException e) {
                 of.close();
                 throw e;
@@ -97,22 +98,41 @@ public final class CachingBackend implements Backend {
         }
     }
 
-    /** One client open of a cached file. */
+    /**
+     * One client open of a cached file. The origin file outlives the client's
+     * close until its outstanding reads finish, so that what was asked for is
+     * still cached.
+     */
     private static final class CachedOpenFile implements OpenFile {
 
         private final CacheKey key;
+        private final String originUrl;
         private final CacheHandle handle;
         private final FileInfo info;
         private final Supplier<CompletableFuture<OpenFile>> openOrigin;
         private CompletableFuture<OpenFile> originFile; // guarded by this
+        private int fetches; // outstanding origin reads, guarded by this
         private boolean closed; // guarded by this
         private final AtomicLong bytesHit = new AtomicLong();
         private final AtomicLong bytesFetched = new AtomicLong();
         private final AtomicLong bytesOut = new AtomicLong();
 
-        CachedOpenFile(CacheKey key, CacheHandle handle, FileInfo info,
+        private final OriginReader reader = new OriginReader() {
+            @Override
+            public CompletableFuture<List<ByteBuffer>> readv(List<Range> missing) {
+                return fetch(missing);
+            }
+
+            @Override
+            public String describe() {
+                return originUrl;
+            }
+        };
+
+        CachedOpenFile(CacheKey key, String originUrl, CacheHandle handle, FileInfo info,
                 Supplier<CompletableFuture<OpenFile>> openOrigin, OpenFile alreadyOpen) {
             this.key = key;
+            this.originUrl = originUrl;
             this.handle = handle;
             this.info = info;
             this.openOrigin = openOrigin;
@@ -136,7 +156,7 @@ public final class CachingBackend implements Backend {
 
         @Override
         public CompletableFuture<List<ByteBuf>> read(List<Range> ranges) {
-            return handle.readv(ranges, missing -> origin().thenCompose(f -> f.readv(missing)))
+            return handle.readv(ranges, reader)
                     .thenApply(r -> {
                         bytesHit.addAndGet(r.bytesHit());
                         bytesFetched.addAndGet(r.bytesFetched());
@@ -155,6 +175,27 @@ public final class CachingBackend implements Backend {
                     bufs.forEach(ByteBuf::release);
                 }
             });
+        }
+
+        private CompletableFuture<List<ByteBuffer>> fetch(List<Range> missing) {
+            CompletableFuture<OpenFile> f;
+            synchronized (this) {
+                f = origin();
+                fetches++;
+            }
+            return f.thenCompose(o -> o.readv(missing)).whenComplete((data, err) -> {
+                CompletableFuture<OpenFile> done;
+                synchronized (this) {
+                    done = --fetches == 0 && closed ? originFile : null;
+                }
+                closeOrigin(done);
+            });
+        }
+
+        private static void closeOrigin(CompletableFuture<OpenFile> f) {
+            if (f != null) {
+                f.thenAccept(OpenFile::close);
+            }
         }
 
         /** The origin file, opened on first use; a failed open is retried by the next miss. */
@@ -183,12 +224,10 @@ public final class CachingBackend implements Backend {
                     return;
                 }
                 closed = true;
-                f = originFile;
+                f = fetches == 0 ? originFile : null; // else the last fetch closes it
             }
             handle.close();
-            if (f != null) {
-                f.thenAccept(OpenFile::close);
-            }
+            closeOrigin(f);
             log.debug("closed {}: {} bytes out, {} from disk, {} fetched", key.id(),
                     bytesOut.get(), bytesHit.get(), bytesFetched.get());
         }

@@ -48,7 +48,7 @@ spec:
             - name: NPODS # = completions
               value: "4"
             - name: ENDPOINTS
-              value: "c111.af.uchicago.edu:1094,c112.af.uchicago.edu:1094,c113.af.uchicago.edu:1094"
+              value: "c111.af.uchicago.edu:1094,c112.af.uchicago.edu:1094,c113.af.uchicago.edu:1094,c114.af.uchicago.edu:1094"
             - name: POD_IP
               valueFrom:
                 fieldRef:
