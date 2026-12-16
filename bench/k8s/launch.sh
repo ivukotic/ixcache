@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Starts one ixbench Job: launch.sh coldhot|warm|stress [start-delay-seconds]
+# Starts one ixbench Job: launch.sh coldhot|warm|stress|webdav [start-delay-seconds]
 #
 # Fills in the run label (also the Job name suffix), a fresh random seed (used
 # by cold selections, so each run reads new files) and, for stress, a common
 # start time far enough ahead for every pod to be scheduled and pull the image.
 set -euo pipefail
 
-kind=${1:?usage: launch.sh coldhot|warm|stress [start-delay-seconds]}
+kind=${1:?usage: launch.sh coldhot|warm|stress|webdav [start-delay-seconds]}
 delay=${2:-180}
 dir=$(cd "$(dirname "$0")" && pwd)
 tmpl="$dir/$kind.yaml"
@@ -28,4 +28,8 @@ echo
 echo "job:      $job"
 [ "$kind" = stress ] && echo "starts:   $(date -d "@$start" 2>/dev/null || echo "$start (epoch)")"
 echo "follow:   kubectl -n ixcache logs -f -l job-name=$job --prefix --max-log-requests=100"
-echo "results:  $dir/collect.sh $job"
+if [ "$kind" = webdav ]; then # prints its own summary
+  echo "results:  kubectl -n ixcache logs -c ixbench job/$job"
+else
+  echo "results:  $dir/collect.sh $job"
+fi

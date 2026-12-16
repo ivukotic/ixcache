@@ -125,6 +125,32 @@ pods or nodes. `--verify` sums ixcache telemetry for the bench pods' IPs per
 instance: bytes out, hit ratio, and bytes fetched from origins.
 `--timeseries` writes the per-second totals and per-endpoint rates to a CSV.
 
+## 3. WebDAV origins
+
+```sh
+bench/k8s/launch.sh webdav
+kubectl -n ixcache logs -f -c ixbench job/ixbench-webdav-<run>
+```
+
+ixcache reads only from `root://` origins. This test (`bench/webdav_ranges.py`,
+`webdav-ranges` in the image) shows how a WebDAV origin would handle the sparse
+reads it sends. It reads directly from the origins, not through a cache, and needs
+no Elasticsearch. For the same file it compares:
+
+- `multi`: one GET with all ranges (a `multipart/byteranges` reply)
+- `par-8`, `par-32`: one GET per range over 8 or 32 keep-alive connections
+- `root`: one XRootD vector read, if the target has a `root://` URL
+
+It first checks that all methods return the same bytes and how many ranges the
+server accepts in one GET (up to 1024, the XRootD limit), then times vector reads of
+16, 64 and 256 ranges of 64 kB. Every read uses new random offsets and the order of
+the methods rotates. Connections and redirect targets are kept between reads.
+
+The default targets are a dCache file at AGLT2 (both protocols) and a StoRM file at
+Mainz (WebDAV only); set others with `--target=<davs URL>[,<root URL>]`. A server
+refusing many ranges is reported but is not a failure; the Job fails if a file
+cannot be opened, the parallel or `root` check reads fail, or the data differ.
+
 ## Running ixbench by hand
 
 ```sh

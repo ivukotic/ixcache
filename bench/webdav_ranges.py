@@ -1,0 +1,520 @@
+#!/usr/bin/env python3
+"""Compare sparse reads of one file over WebDAV/HTTP and over XRootD.
+
+Decides how a WebDAV origin in ixcache should serve a vector read. For every
+target it runs, against the origin directly (no cache involved):
+
+  check  do all methods return the same bytes, and how many ranges does the
+         server accept in one GET? (--check counts, --check-size per range)
+  time   latency of one vector read (--ranges counts, --range-size per range):
+           multi    one GET with all ranges (multipart/byteranges)
+           par-N    one GET per range, over N keep-alive connections
+           root     one kXR_readv through the XRootD Python bindings
+
+Every timed read uses new random offsets, so one method does not warm the
+origin's caches for the next, and the order of the methods rotates. Files stay
+open between reads, as ixcache would keep them: the redirect target (a dCache
+pool) and its connections are reused, and looked up again only when they fail.
+
+Credentials come from X509_USER_PROXY, CA certificates from X509_CERT_DIR.
+Results are "WEBDAV {json}" lines on stdout, then a summary. Exit status: 0 if
+every target could be read and all data agreed, else 1.
+"""
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import random
+import re
+import ssl
+import statistics
+import sys
+import threading
+import time
+import urllib.parse
+
+try:
+    from XRootD import client as xrd
+    from XRootD.client.flags import OpenFlags
+except ImportError:
+    xrd = None
+
+AGLT2 = "/atlaslocalgroupdisk/rucio/user/ivukotic/7d/9b/xcache.test.dat"
+DEFAULT_TARGETS = [
+    # dCache, with both protocols
+    f"davs://webdav.aglt2.org:2880{AGLT2},root://xrootd.aglt2.org:1094/{AGLT2}",
+    # StoRM WebDAV, which has no root:// door
+    "davs://gdav.physik.uni-mainz.de:8443/atlas/atlaslocalgroupdisk/rucio/data25_13p6TeV/01/33/"
+    "data25_13p6TeV.00509399.physics_Main.daq.RAW._lb0200._SFO-11._0001.data",
+]
+MAX_REDIRECTS = 5
+REDIRECTS = (301, 302, 303, 307, 308)
+NETWORK_ERRORS = (OSError, http.client.HTTPException)
+
+
+class ReadError(Exception):
+    pass
+
+
+class HttpStatus(ReadError):
+    def __init__(self, status, reason, url):
+        super().__init__(f"HTTP {status} {reason} from {urllib.parse.urlsplit(url).netloc}")
+        self.status = status
+
+
+def emit(**obj):
+    print("WEBDAV " + json.dumps(obj, separators=(",", ":")), flush=True)
+
+
+def log(msg):
+    print(time.strftime("%H:%M:%S ") + msg, file=sys.stderr, flush=True)
+
+
+def tls_context():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    cadir = os.environ.get("X509_CERT_DIR", "/etc/grid-security/certificates")
+    if os.path.isdir(cadir):
+        ctx.load_verify_locations(capath=cadir)
+    ctx.load_default_certs()
+    proxy = os.environ.get("X509_USER_PROXY")
+    if proxy:
+        ctx.load_cert_chain(proxy)
+        ctx.post_handshake_auth = True
+    else:
+        log("X509_USER_PROXY is not set: only public files can be read")
+    return ctx
+
+
+# ------------------------------------------------------------------------ HTTP
+
+def parse_content_range(value):
+    m = re.match(r"\s*bytes\s+(\d+)-(\d+)/(\d+|\*)", value or "", re.I)
+    if not m:
+        raise ReadError(f"bad Content-Range: {value!r}")
+    return int(m[1]), int(m[2]) + 1, None if m[3] == "*" else int(m[3])
+
+
+def parse_multipart(body, content_type):
+    """Returns [(start, data)] of a multipart/byteranges body."""
+    m = re.search(r'boundary="?([^";]+)"?', content_type, re.I)
+    if not m:
+        raise ReadError("multipart reply without a boundary")
+    delim = b"--" + m[1].strip().encode()
+    parts = []
+    pos = body.find(delim)
+    while pos >= 0:
+        pos += len(delim)
+        if body[pos:pos + 2] == b"--":
+            return parts
+        gap = re.compile(rb"\r?\n\r?\n").search(body, pos)  # EOS ends header lines with a bare LF
+        if not gap:
+            break
+        headers = body[pos:gap.start()].decode("latin-1")
+        cr = re.search(r"^content-range:(.*)$", headers, re.I | re.M)
+        start, stop, _ = parse_content_range(cr[1] if cr else None)
+        data = body[gap.end():gap.end() + stop - start]
+        if len(data) != stop - start:
+            break
+        parts.append((start, data))
+        # Skip the data: it may contain the delimiter.
+        pos = body.find(delim, gap.end() + stop - start)
+    raise ReadError(f"truncated multipart reply after {len(parts)} parts")
+
+
+def pick(parts, ranges):
+    """The requested ranges out of parts, which servers may merge or reorder."""
+    parts = sorted(parts, key=lambda p: p[0])
+    out, i = [], 0
+    for off, n in ranges:  # ascending
+        while i < len(parts) and parts[i][0] + len(parts[i][1]) < off + n:
+            i += 1
+        if i == len(parts) or parts[i][0] > off:
+            raise ReadError(f"reply lacks range {off}-{off + n - 1} ({len(parts)} parts for {len(ranges)} ranges)")
+        rel = off - parts[i][0]
+        out.append(parts[i][1][rel:rel + n])
+    return out
+
+
+class HttpFile:
+    """One open file: its redirect target and keep-alive connections to it."""
+
+    def __init__(self, url, conns, ctx, timeout):
+        self.url = re.sub(r"^dav(s?)://", r"http\1://", url)
+        self.ctx = ctx
+        self.timeout = timeout
+        self.lock = threading.Lock()
+        self.slots = [None] * conns  # (target, connection), each used by one thread at a time
+        self.lookups = self.reconnects = self.redirects = 0
+        self.last_parts = self.last_body = 0
+        t0 = time.perf_counter()
+        self.target, conn = self._resolve()
+        self.open_s = time.perf_counter() - t0
+        self.slots[0] = (self.target, conn)
+        # A busy cache has its connections up already: do not time handshakes.
+        self._parallel(lambda slot, _: self._conn(slot), list(range(conns)), one_each=True)
+
+    def _connect(self, url):
+        u = urllib.parse.urlsplit(url)
+        if u.scheme == "https":
+            return http.client.HTTPSConnection(u.hostname, u.port, timeout=self.timeout, context=self.ctx)
+        if u.scheme == "http":
+            return http.client.HTTPConnection(u.hostname, u.port, timeout=self.timeout)
+        raise ReadError(f"unsupported scheme in {u.scheme}://{u.netloc}")
+
+    @staticmethod
+    def _request(conn, url, spec):
+        u = urllib.parse.urlsplit(url)
+        conn.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""),
+                     headers={"Range": f"bytes={spec}", "Accept-Encoding": "identity",
+                              "User-Agent": "ixbench"})
+        return conn.getresponse()
+
+    def _resolve(self):
+        """Follows redirects; returns the final URL and a connection to it."""
+        self.lookups += 1
+        url = self.url
+        for hop in range(MAX_REDIRECTS + 1):
+            conn = self._connect(url)
+            try:
+                r = self._request(conn, url, "0-0")
+                if r.status in REDIRECTS:
+                    url = urllib.parse.urljoin(url, r.getheader("Location", ""))
+                    conn.close()
+                    continue
+                if r.status == 200:
+                    raise ReadError("server ignores Range (HTTP 200)")
+                if r.status != 206:
+                    raise HttpStatus(r.status, r.reason, url)
+                self.size = parse_content_range(r.getheader("Content-Range"))[2]
+                if self.size is None:
+                    raise ReadError("server does not report the file size")
+                r.read()
+                self.redirects = hop
+                return url, conn
+            except BaseException:
+                conn.close()
+                raise
+        raise ReadError("too many redirects")
+
+    def _conn(self, slot):
+        target = self.target
+        have = self.slots[slot]
+        if have and have[0] == target:
+            return target, have[1]
+        self._drop(slot)
+        conn = self._connect(target)
+        conn.connect()
+        self.slots[slot] = (target, conn)
+        return target, conn
+
+    def _drop(self, slot):
+        if self.slots[slot]:
+            self.slots[slot][1].close()
+            self.slots[slot] = None
+
+    def _get(self, slot, spec, limit):
+        """One ranged GET; returns (content type, content range, body)."""
+        for attempt in (1, 2, 3):
+            target = self.target
+            try:
+                target, conn = self._conn(slot)
+                r = self._request(conn, target, spec)
+                if r.status == 200:
+                    raise ReadError("server ignores Range (HTTP 200)")
+                if r.status != 206:
+                    raise HttpStatus(r.status, r.reason, target)
+                body = r.read(limit + 1)
+                if len(body) > limit:
+                    raise ReadError(f"reply is larger than the {limit} bytes expected")
+                if r.length:  # read(n) does not complain about a short body
+                    raise http.client.IncompleteRead(body, r.length)
+                if r.will_close:
+                    self._drop(slot)
+                elif not r.isclosed():
+                    r.read()  # the end of a chunked body
+                return r.getheader("Content-Type", ""), r.getheader("Content-Range"), body
+            except NETWORK_ERRORS:
+                self._drop(slot)
+                with self.lock:
+                    self.reconnects += 1
+                if attempt == 3:
+                    raise
+                if attempt == 2:
+                    self._lookup_again(target)
+            except HttpStatus as e:
+                self._drop(slot)
+                # A redirect target expires; the door itself would answer the same again.
+                if attempt == 3 or not self.redirects or e.status in (400, 413, 416, 431):
+                    raise
+                self._lookup_again(target)
+            except BaseException:
+                self._drop(slot)
+                raise
+
+    def _lookup_again(self, failed):
+        with self.lock:
+            if self.target == failed:
+                self.target, conn = self._resolve()
+                conn.close()
+
+    def _parallel(self, fn, items, one_each=False):
+        """Runs fn(slot, item) for all items, one thread per connection."""
+        results, errors = [None] * len(items), []
+        todo = iter(range(len(items)))
+        lock = threading.Lock()
+
+        def worker(slot):
+            while not errors:
+                with lock:
+                    i = next(todo, None)
+                if i is None:
+                    return
+                try:
+                    results[i] = fn(slot, items[i])
+                except Exception as e:
+                    errors.append(e)
+                if one_each:
+                    return
+
+        threads = [threading.Thread(target=worker, args=(s,), daemon=True)
+                   for s in range(min(len(self.slots), len(items)))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors:
+            raise errors[0]
+        return results
+
+    def read_multi(self, ranges):
+        spec = ",".join(f"{o}-{o + n - 1}" for o, n in ranges)
+        limit = sum(n for _, n in ranges) + 1024 * len(ranges) + 65536
+        ctype, crange, body = self._get(0, spec, limit)
+        if ctype.lower().startswith("multipart/"):
+            parts = parse_multipart(body, ctype)
+        else:
+            parts = [(parse_content_range(crange)[0], body)]
+        self.last_parts, self.last_body = len(parts), len(body)
+        return pick(parts, ranges)
+
+    def read_parallel(self, ranges):
+        def one(slot, r):
+            ctype, crange, body = self._get(slot, f"{r[0]}-{r[0] + r[1] - 1}", r[1] + 65536)
+            return pick([(parse_content_range(crange)[0], body)], [r])[0]
+        return self._parallel(one, ranges)
+
+    def close(self):
+        for s in range(len(self.slots)):
+            self._drop(s)
+
+
+# ---------------------------------------------------------------------- XRootD
+
+class RootFile:
+    def __init__(self, url, timeout):
+        self.timeout = timeout
+        self.f = xrd.File()
+        t0 = time.perf_counter()
+        self._ok(self.f.open(url, OpenFlags.READ, timeout=timeout))
+        self.size = self._ok(self.f.stat(timeout=timeout)).size
+        self.open_s = time.perf_counter() - t0
+
+    @staticmethod
+    def _ok(reply):
+        status, value = reply
+        if not status.ok:
+            raise ReadError(status.message.strip())
+        return value
+
+    def read(self, ranges):
+        info = self._ok(self.f.vector_read(chunks=ranges, timeout=self.timeout))
+        out = [bytes(c.buffer) for c in info.chunks]
+        if [len(b) for b in out] != [n for _, n in ranges]:
+            raise ReadError("short vector read")
+        return out
+
+    def close(self):
+        self.f.close(timeout=self.timeout)
+
+
+# ------------------------------------------------------------------------ runs
+
+def random_ranges(rng, size, count, length):
+    """count distinct aligned ranges in ascending order, or None if the file is too small."""
+    blocks = size // length
+    if blocks < count:
+        return None
+    return [(b * length, length) for b in sorted(rng.sample(range(blocks), count))]
+
+
+def digest(bufs):
+    h = hashlib.sha256()
+    for b in bufs:
+        h.update(b)
+    return h.hexdigest()
+
+
+def attempt(fn, *args):
+    try:
+        return fn(*args), None
+    except (ReadError,) + NETWORK_ERRORS as e:
+        return None, f"{type(e).__name__}: {e}"[:300]
+
+
+def run_target(spec, a, ctx, rng):
+    """Returns (summary lines, ok)."""
+    dav, _, root = spec.partition(",")
+    name = urllib.parse.urlsplit(dav).hostname
+    lines, ok = [f"=== {name}"], True
+    files, methods = [], {}  # methods: name -> (file, read function)
+
+    def add(label, make, read):
+        nonlocal ok
+        f, err = attempt(make)
+        if err:
+            ok = False
+            lines.append(f"{label}: cannot open: {err}")
+            emit(type="open", target=name, method=label, err=err)
+            return
+        files.append(f)
+        methods[label] = (f, getattr(f, read))
+        emit(type="open", target=name, method=label, size=f.size, open_ms=round(f.open_s * 1e3, 1),
+             redirects=getattr(f, "redirects", None))
+
+    try:
+        add("multi", lambda: HttpFile(dav, 1, ctx, a.timeout), "read_multi")
+        for n in a.parallel:
+            add(f"par-{n}", lambda: HttpFile(dav, n, ctx, a.timeout), "read_parallel")
+        if not root:
+            lines.append("root: no root:// URL for this target")
+        elif xrd is None:
+            ok = False
+            lines.append("root: skipped, the XRootD Python bindings are not installed")
+        else:
+            add("root", lambda: RootFile(root, a.timeout), "read")
+        if not methods:
+            return lines, False
+
+        sizes = {f.size for f in files}
+        if len(sizes) != 1:
+            return lines + [f"FAILED: methods disagree on the file size: {sorted(sizes)}"], False
+        size = sizes.pop()
+        lines.append(f"file size {size / 1e6:.1f} MB; open: " + ", ".join(
+            f"{m} {f.open_s * 1e3:.0f} ms" for m, (f, _) in methods.items()))
+
+        lines.append(f"\ncheck, {a.check_size} B per range")
+        uniform = True
+        for count in a.check:
+            ranges = random_ranges(rng, size, count, a.check_size)
+            if not ranges:
+                lines.append(f"  {count:5} ranges: file too small")
+                continue
+            digests, notes = {}, []
+            for m, (f, read) in methods.items():
+                bufs, err = attempt(read, ranges)
+                if err:
+                    ok = ok and m == "multi"  # refusing many ranges is a result, not a failure
+                    notes.append(f"{m} FAILED ({err})")
+                    emit(type="check", target=name, method=m, ranges=count, err=err)
+                    continue
+                digests[m] = digest(bufs)
+                uniform = uniform and len(set(b"".join(bufs))) == 1
+                extra = {"parts": f.last_parts, "body": f.last_body} if m == "multi" else {}
+                emit(type="check", target=name, method=m, ranges=count, sha256=digests[m], **extra)
+                if m == "multi":
+                    notes.append(f"multi ok ({f.last_parts} parts)")
+            same = len(set(digests.values())) == 1
+            if len(digests) > 1 and not same:
+                ok = False
+                notes.append("DATA DIFFERS: " + ", ".join(f"{m}={d[:8]}" for m, d in digests.items()))
+            elif len(digests) > 1:
+                notes.append(f"data identical in {', '.join(digests)}")
+            lines.append(f"  {count:5} ranges: " + "; ".join(notes))
+        if uniform:
+            lines.append("  note: every byte read was the same, so this file cannot reveal misplaced data")
+
+        times = {}
+        for count in a.ranges:
+            for i in range(a.repeats):
+                order = list(methods)
+                k = i % len(order)
+                for m in order[k:] + order[:k]:
+                    ranges = random_ranges(rng, size, count, a.range_size)
+                    if not ranges:
+                        continue
+                    f, read = methods[m]
+                    t0 = time.perf_counter()
+                    _, err = attempt(read, ranges)
+                    dt = time.perf_counter() - t0
+                    times.setdefault((count, m), []).append(None if err else dt)
+                    emit(type="time", target=name, method=m, ranges=count, range_size=a.range_size,
+                         iter=i, ms=round(dt * 1e3, 2), **({"err": err} if err else {}))
+
+        lines.append(f"\ntime of one vector read, {a.range_size} B per range, {a.repeats} repeats (ms)")
+        lines.append(f"  {'ranges':>6} {'method':8} {'median':>9} {'min':>9} {'max':>9} {'MB/s':>8} "
+                     f"{'vs root':>8} {'failed':>7}")
+        for count in a.ranges:
+            if not any(c == count for c, _ in times):
+                lines.append(f"  {count:6} file too small")
+                continue
+            good = {m: [t for t in times[(count, m)] if t is not None] for m in methods}
+            base = statistics.median(good["root"]) if good.get("root") else None
+            for m, ts in good.items():
+                failed = len(times[(count, m)]) - len(ts)
+                if not ts:
+                    lines.append(f"  {count:6} {m:8} {'-':>9} {'-':>9} {'-':>9} {'-':>8} {'-':>8} {failed:7}")
+                    continue
+                med = statistics.median(ts)
+                rel = f"{med / base:.2f}x" if base else "-"
+                lines.append(f"  {count:6} {m:8} {med * 1e3:9.1f} {min(ts) * 1e3:9.1f} {max(ts) * 1e3:9.1f} "
+                             f"{count * a.range_size / med / 1e6:8.1f} {rel:>8} {failed:7}")
+        for m, (f, _) in methods.items():
+            if isinstance(f, HttpFile) and (f.reconnects or f.lookups > 1):
+                lines.append(f"  {m}: {f.reconnects} broken connections, redirect looked up {f.lookups} times")
+        return lines, ok
+    finally:
+        for f in files:
+            f.close()
+
+
+def int_list(lo, hi):
+    def parse(s):
+        values = [int(x) for x in s.split(",") if x.strip()]
+        if not values or any(not lo <= v <= hi for v in values):
+            raise argparse.ArgumentTypeError(f"expected comma-separated numbers from {lo} to {hi}")
+        return values
+    return parse
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--target", action="append", metavar="DAV_URL[,ROOT_URL]",
+                   help="file to read, repeatable (default: one dCache and one StoRM file)")
+    # 1024 elements is the kXR_readv limit.
+    p.add_argument("--ranges", type=int_list(1, 1024), default=[16, 64, 256], help="ranges per timed read")
+    p.add_argument("--range-size", type=int, default=65536, help="bytes per timed range (ixcache block size)")
+    p.add_argument("--parallel", type=int_list(1, 256), default=[8, 32], help="connection counts for par-N")
+    p.add_argument("--repeats", type=int, default=20)
+    p.add_argument("--check", type=int_list(1, 1024), default=[2, 16, 64, 256, 1024], help="ranges per check")
+    p.add_argument("--check-size", type=int, default=4096)
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--timeout", type=int, default=60, help="seconds without progress before a read fails")
+    a = p.parse_args()
+    if min(a.range_size, a.check_size, a.repeats, a.timeout) < 1:
+        p.error("sizes, --repeats and --timeout must be positive")
+
+    ctx, rng = tls_context(), random.Random(a.seed)
+    summary, all_ok = [], True
+    for t in a.target or DEFAULT_TARGETS:
+        log(f"reading {t}")
+        lines, ok = run_target(t, a, ctx, rng)
+        summary += lines + [""]
+        all_ok = all_ok and ok
+    print("\n" + "\n".join(summary) + ("all targets ok" if all_ok else "SOME TARGETS FAILED, see above"), flush=True)
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

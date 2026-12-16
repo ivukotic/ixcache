@@ -47,6 +47,8 @@ jobs:
         run: |
           docker run --rm ixbench:test --help
           docker run --rm --entrypoint xrdcp ixbench:test --version
+          docker run --rm --entrypoint webdav-ranges ixbench:test --help
+          docker run --rm --entrypoint python3 ixbench:test -c 'from XRootD import client'
           printf 'IXBENCH {"type":"config","mode":"warm","run":"t","pod":0}\nIXBENCH {"type":"xfer","run":"t","pod":0,"endpoint":"e:1094","path":"/p","origin":"o:1094","size":1,"bytes":1,"rc":0,"start":0,"end":1,"ttfb":0.1}\n' > /tmp/t.log
           docker run --rm -v /tmp/t.log:/t.log:ro ixbench:test report /t.log
 
