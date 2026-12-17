@@ -1,5 +1,5 @@
 #Requires -Version 7
-# Starts one ixbench Job: launch.ps1 coldhot|warm|stress [start-delay-seconds]
+# Starts one ixbench Job: launch.ps1 coldhot|warm|stress|webdav [start-delay-seconds]
 #
 # PowerShell port of launch.sh. Fills in the run label (also the Job name
 # suffix), a fresh random seed (used by cold selections, so each run reads new
@@ -7,7 +7,7 @@
 # be scheduled and pull the image.
 param(
     [Parameter(Mandatory, Position = 0)]
-    [ValidateSet('coldhot', 'warm', 'stress')]
+    [ValidateSet('coldhot', 'warm', 'stress', 'webdav')]
     [string]$Kind,
 
     [Parameter(Position = 1)]
@@ -36,4 +36,8 @@ if ($Kind -eq 'stress') {
     Write-Host "starts:   $local ($start epoch)"
 }
 Write-Host "follow:   kubectl -n ixcache logs -f -l job-name=$job --prefix --max-log-requests=100"
-Write-Host "results:  $(Join-Path $PSScriptRoot 'collect.ps1') $job"
+if ($Kind -eq 'webdav') { # prints its own summary
+    Write-Host "results:  kubectl -n ixcache logs -c ixbench job/$job"
+} else {
+    Write-Host "results:  $(Join-Path $PSScriptRoot 'collect.ps1') $job"
+}
