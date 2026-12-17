@@ -41,13 +41,14 @@ try:
 except ImportError:
     xrd = None
 
-AGLT2 = "/atlaslocalgroupdisk/rucio/user/ivukotic/7d/9b/xcache.test.dat"
+AGLT2 = "/atlasdatadisk/rucio/mc20_13TeV/c5/4c/DAOD_PHYS.49688267._000087.pool.root.1"
+# Ordinary production files: replace them when Rucio has deleted them.
 DEFAULT_TARGETS = [
-    # dCache, with both protocols
+    # dCache, with both protocols, 3.6 GB
     f"davs://webdav.aglt2.org:2880{AGLT2},root://xrootd.aglt2.org:1094/{AGLT2}",
-    # StoRM WebDAV, which has no root:// door
-    "davs://gdav.physik.uni-mainz.de:8443/atlas/atlaslocalgroupdisk/rucio/data25_13p6TeV/01/33/"
-    "data25_13p6TeV.00509399.physics_Main.daq.RAW._lb0200._SFO-11._0001.data",
+    # StoRM WebDAV, which has no root:// door, 41 MB
+    "davs://grid03.ge.infn.it:8443/webdav/atlasdatadisk/rucio/mc20_13TeV/00/00/"
+    "log.53852307._025905.job.log.tgz.1",
 ]
 MAX_REDIRECTS = 5
 REDIRECTS = (301, 302, 303, 307, 308)
@@ -459,6 +460,8 @@ def run_target(spec, a, ctx, rng):
             if not any(c == count for c, _ in times):
                 lines.append(f"  {count:6} file too small")
                 continue
+            if count * a.range_size > size / 2:
+                lines.append(f"  {count:6} note: covers over half of the file, so not a sparse read")
             good = {m: [t for t in times[(count, m)] if t is not None] for m in methods}
             base = statistics.median(good["root"]) if good.get("root") else None
             for m, ts in good.items():
@@ -493,7 +496,7 @@ def main():
     p.add_argument("--target", action="append", metavar="DAV_URL[,ROOT_URL]",
                    help="file to read, repeatable (default: one dCache and one StoRM file)")
     # 1024 elements is the kXR_readv limit.
-    p.add_argument("--ranges", type=int_list(1, 1024), default=[16, 64, 256], help="ranges per timed read")
+    p.add_argument("--ranges", type=int_list(1, 1024), default=[1, 16, 64, 256], help="ranges per timed read")
     p.add_argument("--range-size", type=int, default=65536, help="bytes per timed range (ixcache block size)")
     p.add_argument("--parallel", type=int_list(1, 256), default=[8, 32], help="connection counts for par-N")
     p.add_argument("--repeats", type=int, default=20)

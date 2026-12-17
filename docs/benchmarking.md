@@ -143,11 +143,13 @@ no Elasticsearch. For the same file it compares:
 
 It first checks that all methods return the same bytes and how many ranges the
 server accepts in one GET (up to 1024, the XRootD limit), then times vector reads of
-16, 64 and 256 ranges of 64 kB. Every read uses new random offsets and the order of
+1, 16, 64 and 256 ranges of 64 kB. Every read uses new random offsets and the order of
 the methods rotates. Connections and redirect targets are kept between reads.
 
-The default targets are a dCache file at AGLT2 (both protocols) and a StoRM file at
-Mainz (WebDAV only); set others with `--target=<davs URL>[,<root URL>]`. A server
+The targets are set in `webdav.yaml`: a dCache file at AGLT2 (both protocols) and a
+StoRM file at Genova (WebDAV only). Replace them when Rucio has deleted them, with
+`--target=<davs URL>[,<root URL>]`. Use files much larger than the largest read
+(256 ranges of 64 kB are 17 MB), or the reads are not sparse. A server
 refusing many ranges is reported but is not a failure; the Job fails if a file
 cannot be opened, the parallel or `root` check reads fail, or the data differ.
 

@@ -68,8 +68,11 @@ spec:
           imagePullPolicy: Always
           command: [webdav-ranges]
           args:
-            # Other files: --target=<davs URL>[,<root URL>], repeatable.
-            - --ranges=16,64,256
+            # <davs URL>[,<root URL>], repeatable. Ordinary production files:
+            # replace them when Rucio has deleted them.
+            - --target=davs://webdav.aglt2.org:2880/atlasdatadisk/rucio/mc20_13TeV/c5/4c/DAOD_PHYS.49688267._000087.pool.root.1,root://xrootd.aglt2.org:1094//atlasdatadisk/rucio/mc20_13TeV/c5/4c/DAOD_PHYS.49688267._000087.pool.root.1
+            - --target=davs://grid03.ge.infn.it:8443/webdav/atlasdatadisk/rucio/mc20_13TeV/00/00/log.53852307._025905.job.log.tgz.1
+            - --ranges=1,16,64,256
             - --range-size=65536
             - --parallel=8,32
             - --repeats=20
