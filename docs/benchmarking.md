@@ -151,7 +151,8 @@ StoRM file at Genova (WebDAV only). Replace them when Rucio has deleted them, wi
 `--target=<davs URL>[,<root URL>]`. Use files much larger than the largest read
 (256 ranges of 64 kB are 17 MB), or the reads are not sparse. A server
 refusing many ranges is reported but is not a failure; the Job fails if a file
-cannot be opened, the parallel or `root` check reads fail, or the data differ.
+cannot be opened, the parallel or `root` check reads fail, the data differ, or timed
+reads fail (except `multi` at range counts that the server refused in the check).
 
 ## Running ixbench by hand
 

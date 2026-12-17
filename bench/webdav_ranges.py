@@ -243,22 +243,24 @@ class HttpFile:
                 if attempt == 3:
                     raise
                 if attempt == 2:
-                    self._lookup_again(target)
+                    self._lookup_again(slot, target)
             except HttpStatus as e:
                 self._drop(slot)
                 # A redirect target expires; the door itself would answer the same again.
                 if attempt == 3 or not self.redirects or e.status in (400, 413, 416, 431):
                     raise
-                self._lookup_again(target)
+                self._lookup_again(slot, target)
             except BaseException:
                 self._drop(slot)
                 raise
 
-    def _lookup_again(self, failed):
+    def _lookup_again(self, slot, failed):
         with self.lock:
             if self.target == failed:
+                # Keep the connection: dCache ends the transfer, and with it the
+                # validity of the target, when its last connection closes.
                 self.target, conn = self._resolve()
-                conn.close()
+                self.slots[slot] = (self.target, conn)
 
     def _parallel(self, fn, items, one_each=False):
         """Runs fn(slot, item) for all items, one thread per connection."""
@@ -407,6 +409,7 @@ def run_target(spec, a, ctx, rng):
 
         lines.append(f"\ncheck, {a.check_size} B per range")
         uniform = True
+        refused = []  # range counts that multi could not read
         for count in a.check:
             ranges = random_ranges(rng, size, count, a.check_size)
             if not ranges:
@@ -416,7 +419,10 @@ def run_target(spec, a, ctx, rng):
             for m, (f, read) in methods.items():
                 bufs, err = attempt(read, ranges)
                 if err:
-                    ok = ok and m == "multi"  # refusing many ranges is a result, not a failure
+                    if m == "multi":  # refusing many ranges is a result, not a failure
+                        refused.append(count)
+                    else:
+                        ok = False
                     notes.append(f"{m} FAILED ({err})")
                     emit(type="check", target=name, method=m, ranges=count, err=err)
                     continue
@@ -466,6 +472,8 @@ def run_target(spec, a, ctx, rng):
             base = statistics.median(good["root"]) if good.get("root") else None
             for m, ts in good.items():
                 failed = len(times[(count, m)]) - len(ts)
+                if failed and not (m == "multi" and refused and count >= min(refused)):
+                    ok = False
                 if not ts:
                     lines.append(f"  {count:6} {m:8} {'-':>9} {'-':>9} {'-':>9} {'-':>8} {'-':>8} {failed:7}")
                     continue
