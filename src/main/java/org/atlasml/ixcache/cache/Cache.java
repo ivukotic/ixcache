@@ -23,6 +23,8 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.PooledByteBufAllocator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -42,6 +44,7 @@ public final class Cache implements Closeable {
 
     private final CacheConfig cfg;
     private final ExecutorService io;
+    private final ByteBufAllocator allocator;
     private final WriteBudget writes = new WriteBudget(MAX_PENDING_WRITE_BYTES);
     private final ScheduledExecutorService timer;
     private final Map<String, Entry> entries = new HashMap<>(); // guarded by this
@@ -76,9 +79,10 @@ public final class Cache implements Closeable {
         }
     }
 
-    private Cache(CacheConfig cfg, ExecutorService io) {
+    private Cache(CacheConfig cfg, ExecutorService io, ByteBufAllocator allocator) {
         this.cfg = cfg;
         this.io = io;
+        this.allocator = allocator;
         this.timer = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "ixcache-flush");
             t.setDaemon(true);
@@ -93,8 +97,12 @@ public final class Cache implements Closeable {
 
     /** As {@link #open(CacheConfig)}, with {@code io} running disk reads, writes and closes. */
     public static Cache open(CacheConfig cfg, ExecutorService io) throws IOException {
+        return open(cfg, io, PooledByteBufAllocator.DEFAULT);
+    }
+
+    static Cache open(CacheConfig cfg, ExecutorService io, ByteBufAllocator allocator) throws IOException {
         Files.createDirectories(cfg.root());
-        Cache c = new Cache(cfg, io);
+        Cache c = new Cache(cfg, io, allocator);
         c.recover();
         long period = cfg.flushInterval().toMillis();
         c.timer.scheduleWithFixedDelay(c::flushOpen, period, period, TimeUnit.MILLISECONDS);
@@ -207,14 +215,14 @@ public final class Cache implements Closeable {
         Files.deleteIfExists(e.data);
         Files.deleteIfExists(e.meta);
         FileMeta meta = new FileMeta(key.id(), originUrl, fileSize, cfg.blockSize(), e.lastAccess, new BitSet());
-        e.file = CachedFile.open(e.data, e.meta, meta, cfg.maxRequestBytes(), io, writes, published(e), true);
+        e.file = CachedFile.open(e.data, e.meta, meta, cfg.maxRequestBytes(), io, writes, allocator, published(e), true);
         entries.put(key.id(), e);
         return e;
     }
 
     private CachedFile openExisting(Entry e) throws IOException {
         FileMeta meta = FileMeta.read(e.meta);
-        return CachedFile.open(e.data, e.meta, meta, cfg.maxRequestBytes(), io, writes, published(e), false);
+        return CachedFile.open(e.data, e.meta, meta, cfg.maxRequestBytes(), io, writes, allocator, published(e), false);
     }
 
     private java.util.function.LongConsumer published(Entry e) {

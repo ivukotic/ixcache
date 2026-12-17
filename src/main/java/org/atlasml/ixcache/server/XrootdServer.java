@@ -11,6 +11,7 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicLong;
 
 import eu.emi.security.authn.x509.X509CertChainValidator;
 import io.netty.bootstrap.ServerBootstrap;
@@ -55,6 +56,8 @@ public final class XrootdServer implements AutoCloseable {
 
     private final EventLoopGroup boss = new NioEventLoopGroup(1);
     private final EventLoopGroup workers = new NioEventLoopGroup();
+    /** Bytes of reads requested by all clients and not sent yet (see ClientHandler). */
+    private final AtomicLong pendingBytes = new AtomicLong();
     private Channel channel;
 
     private XrootdServer() {
@@ -98,7 +101,7 @@ public final class XrootdServer implements AutoCloseable {
                     .childHandler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         protected void initChannel(SocketChannel ch) {
-                            initPipeline(ch.pipeline(), login, backend, cfg.site(), telemetry);
+                            initPipeline(ch.pipeline(), login, backend, cfg.site(), telemetry, s.pendingBytes);
                         }
                     })
                     .bind(new InetSocketAddress(cfg.port())).sync().channel();
@@ -149,12 +152,12 @@ public final class XrootdServer implements AutoCloseable {
     }
 
     private static void initPipeline(ChannelPipeline p, LoginStage login, Backend backend,
-            Optional<String> site, Telemetry telemetry) {
+            Optional<String> site, Telemetry telemetry, AtomicLong pendingBytes) {
         // Per-connection state: the session and client handlers share one TLSSessionInfo.
         TLSSessionInfo tls = new TLSSessionInfo(new ServerProtocolFlags(kXR_isServer));
         SigningPolicy signing = new SigningPolicy();
 
-        ClientHandler client = new ClientHandler(backend, site, telemetry);
+        ClientHandler client = new ClientHandler(backend, site, telemetry, pendingBytes);
         client.setTlsSessionInfo(tls);
         client.setSigningPolicy(signing);
 

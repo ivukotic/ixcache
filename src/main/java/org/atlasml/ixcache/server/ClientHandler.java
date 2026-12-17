@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -31,6 +32,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.internal.PlatformDependent;
 import org.atlasml.ixcache.cache.Range;
 import org.atlasml.ixcache.path.RequestPath;
 import org.atlasml.ixcache.telemetry.Telemetry;
@@ -79,10 +81,17 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
      * requests are read from it, so a slow or greedy client cannot fill memory.
      */
     static final long MAX_PENDING_BYTES = 64L * 1024 * 1024;
+    /**
+     * The same for all connections together: past this, each connection gets only one
+     * request at a time, so that many clients cannot use up direct memory. The other
+     * half is for what origins send, disk writes and the allocator's overhead.
+     */
+    static final long MAX_PENDING_BYTES_ALL = PlatformDependent.maxDirectMemory() / 2;
 
     private final Backend backend;
     private final Optional<String> site;
     private final Telemetry telemetry; // may be null
+    private final AtomicLong pendingAll; // shared by all connections of the server
     private final Map<Integer, Open> files = new HashMap<>();
     private int nextHandle;
     private long pendingBytes;
@@ -105,10 +114,11 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
         }
     }
 
-    ClientHandler(Backend backend, Optional<String> site, Telemetry telemetry) {
+    ClientHandler(Backend backend, Optional<String> site, Telemetry telemetry, AtomicLong pendingAll) {
         this.backend = backend;
         this.site = site;
         this.telemetry = telemetry;
+        this.pendingAll = pendingAll;
     }
 
     @Override
@@ -187,10 +197,9 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
             return new ReadResponse(msg, Unpooled.EMPTY_BUFFER, false);
         }
         reserve(r.length());
-        reply(msg, o.file.read(List.of(r)),
+        reply(msg, o.file.read(List.of(r)), r.length(),
                 data -> new ReadResponse(msg, data.get(0), false),
                 err -> {
-                    unreserve(r.length());
                     if (err == null) {
                         o.bytesOut += r.length();
                     } else {
@@ -259,10 +268,9 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
                 });
         long bytes = total;
         reserve(bytes);
-        reply(msg, all,
+        reply(msg, all, bytes,
                 data -> new ReadVResponse(msg, reqs, data, 0, reqs.length, false),
                 err -> {
-                    unreserve(bytes);
                     byFile.forEach((o, idx) -> {
                         if (err == null) {
                             idx.forEach(i -> o.bytesOut += ranges[i].length());
@@ -319,26 +327,29 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
     /** Answers {@code msg} on the event loop when {@code f} completes. */
     private <T, R extends XrootdRequest> void reply(R msg, CompletableFuture<T> f,
             Function<T, Object> response) {
-        reply(msg, f, response, err -> { });
+        reply(msg, f, 0, response, err -> { });
     }
 
     /**
      * As above; {@code done} then runs on the event loop with the error, or null on
-     * success. A response not sent because the client has gone is released.
+     * success. A response not sent because the client has gone is released. The
+     * {@code reserved} bytes are given back once the response is written to the socket.
      */
-    private <T, R extends XrootdRequest> void reply(R msg, CompletableFuture<T> f,
+    private <T, R extends XrootdRequest> void reply(R msg, CompletableFuture<T> f, long reserved,
             Function<T, Object> response, Consumer<Throwable> done) {
         f.whenComplete((v, err) -> onLoop(() -> {
             done.accept(err);
             if (err != null) {
+                unreserve(reserved);
                 fail(msg, err);
                 return;
             }
             Object r = response.apply(v);
             if (ctx.channel().isActive()) {
-                respond(ctx, r);
+                respond(ctx, r).addListener(w -> unreserve(reserved));
             } else {
                 ReferenceCountUtil.release(r);
+                unreserve(reserved);
             }
         }));
     }
@@ -346,17 +357,21 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
     /** Counts {@code bytes} of requested reads against this connection, pausing it if needed. */
     private void reserve(long bytes) {
         pendingBytes += bytes;
+        pendingAll.addAndGet(bytes);
         updateAutoRead();
     }
 
     private void unreserve(long bytes) {
         pendingBytes -= bytes;
+        pendingAll.addAndGet(-bytes);
         updateAutoRead();
     }
 
     /** Reads requests only while few bytes are pending and the outbound buffer has room. */
     private void updateAutoRead() {
-        boolean read = pendingBytes < MAX_PENDING_BYTES && ctx.channel().isWritable();
+        // With nothing pending it always reads: nothing else would make it start again.
+        boolean read = ctx.channel().isWritable() && (pendingBytes == 0
+                || (pendingBytes < MAX_PENDING_BYTES && pendingAll.get() < MAX_PENDING_BYTES_ALL));
         if (ctx.channel().config().isAutoRead() != read) {
             ctx.channel().config().setAutoRead(read);
         }

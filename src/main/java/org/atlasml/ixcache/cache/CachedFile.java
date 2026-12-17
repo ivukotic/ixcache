@@ -21,7 +21,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.function.LongConsumer;
 
 import io.netty.buffer.ByteBuf;
-import io.netty.buffer.PooledByteBufAllocator;
+import io.netty.buffer.ByteBufAllocator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -55,6 +55,7 @@ final class CachedFile {
     private final FileChannel data;
     private final Executor io;
     private final WriteBudget writes;
+    private final ByteBufAllocator allocator;
     private final LongConsumer onPublished;
 
     private final Object lock = new Object();
@@ -70,7 +71,7 @@ final class CachedFile {
     }
 
     private CachedFile(Path dataPath, Path metaPath, FileMeta meta, int maxRequestBytes,
-            Executor io, WriteBudget writes, LongConsumer onPublished) throws IOException {
+            Executor io, WriteBudget writes, ByteBufAllocator allocator, LongConsumer onPublished) throws IOException {
         this.metaPath = metaPath;
         this.key = meta.key();
         this.originUrl = meta.originUrl();
@@ -81,6 +82,7 @@ final class CachedFile {
         this.lastAccess = meta.lastAccess();
         this.io = io;
         this.writes = writes;
+        this.allocator = allocator;
         this.onPublished = onPublished;
         this.data = FileChannel.open(dataPath, StandardOpenOption.CREATE, StandardOpenOption.READ,
                 StandardOpenOption.WRITE);
@@ -92,8 +94,9 @@ final class CachedFile {
      * {@code writes} limits the fetched data waiting for {@code io} to write it.
      */
     static CachedFile open(Path dataPath, Path metaPath, FileMeta meta, int maxRequestBytes,
-            Executor io, WriteBudget writes, LongConsumer onPublished, boolean isNew) throws IOException {
-        CachedFile f = new CachedFile(dataPath, metaPath, meta, maxRequestBytes, io, writes, onPublished);
+            Executor io, WriteBudget writes, ByteBufAllocator allocator, LongConsumer onPublished, boolean isNew)
+            throws IOException {
+        CachedFile f = new CachedFile(dataPath, metaPath, meta, maxRequestBytes, io, writes, allocator, onPublished);
         if (isNew) {
             synchronized (f.lock) {
                 f.dirty = true;
@@ -121,7 +124,7 @@ final class CachedFile {
     /**
      * Reads {@code requested} ranges, serving present blocks from disk and
      * fetching missing ones from {@code origin}. Ranges past end of file are
-     * truncated. Disk reads run on the I/O executor, not the calling thread. The
+     * truncated. Disk reads and copying run on the I/O executor, not the calling thread. The
      * result's buffers are pooled: the caller must release them.
      */
     CompletableFuture<ReadResult> read(List<Range> requested, OriginReader origin) {
@@ -162,33 +165,37 @@ final class CachedFile {
 
         long fetched = fetch(toFetch, pending, origin);
 
-        ByteBuf[] out = new ByteBuf[ranges.size()];
-        for (int i = 0; i < out.length; i++) {
-            int len = ranges.get(i).length();
-            out[i] = PooledByteBufAllocator.DEFAULT.directBuffer(len, len).writerIndex(len);
-        }
-        CompletableFuture<Long> hits;
-        if (hit.isEmpty()) {
-            hits = CompletableFuture.completedFuture(0L);
-        } else {
-            try {
-                hits = CompletableFuture.supplyAsync(() -> readHits(ranges, out, hit), io);
-            } catch (RejectedExecutionException e) {
-                hits = CompletableFuture.failedFuture(new IOException("cache closed: " + key));
-            }
-        }
-        // thenCombine waits for both, so nothing writes into out once it is released.
-        return hits.thenCombine(CompletableFuture.allOf(pending.values().toArray(CompletableFuture[]::new)),
-                (bytesHit, v) -> {
-                    copyPending(ranges, out, pending);
-                    return new ReadResult(List.of(out), bytesHit, fetched);
-                }).whenComplete((r, err) -> {
-                    if (err != null) {
-                        for (ByteBuf b : out) {
-                            b.release();
-                        }
-                    }
+        // Buffers are taken only now that everything fetched has arrived: an origin can
+        // take minutes, and memory held that long for many reads at once runs out.
+        return CompletableFuture.allOf(pending.values().toArray(CompletableFuture[]::new))
+                .thenApplyAsync(v -> assemble(ranges, hit, pending, fetched), io)
+                .exceptionally(e -> {
+                    Throwable t = unwrap(e);
+                    throw new CompletionException(t instanceof RejectedExecutionException
+                            ? new IOException("cache closed: " + key) : t);
                 });
+    }
+
+    /** Puts together a read from blocks on disk and fetched ones. */
+    private ReadResult assemble(List<Range> ranges, BitSet hit, Map<Integer, CompletableFuture<ByteBuffer>> pending,
+            long fetched) {
+        ByteBuf[] out = new ByteBuf[ranges.size()];
+        try {
+            for (int i = 0; i < out.length; i++) {
+                int len = ranges.get(i).length();
+                out[i] = allocator.directBuffer(len, len).writerIndex(len);
+            }
+            long bytesHit = hit.isEmpty() ? 0 : readHits(ranges, out, hit);
+            copyPending(ranges, out, pending);
+            return new ReadResult(List.of(out), bytesHit, fetched);
+        } catch (Throwable t) { // including OutOfMemoryError from the allocation
+            for (ByteBuf b : out) {
+                if (b != null) {
+                    b.release();
+                }
+            }
+            throw t;
+        }
     }
 
     /**
@@ -287,8 +294,9 @@ final class CachedFile {
     }
 
     private void publish(int[] run, Range r, ByteBuffer buf) {
-        ByteBuf staging = PooledByteBufAllocator.DEFAULT.directBuffer(Math.min(WRITE_CHUNK, buf.remaining()));
+        ByteBuf staging = null;
         try {
+            staging = allocator.directBuffer(Math.min(WRITE_CHUNK, buf.remaining()));
             long pos = r.offset();
             while (buf.hasRemaining()) {
                 int n = Math.min(staging.capacity(), buf.remaining());
@@ -299,12 +307,14 @@ final class CachedFile {
                     pos += data.write(chunk, pos);
                 }
             }
-        } catch (IOException e) {
+        } catch (IOException | OutOfMemoryError e) { // without discard, the blocks would stay in flight for good
             log.warn("cache write failed for {} at {}: {}", key, r, e.toString());
             discard(blocksOf(run));
             return;
         } finally {
-            staging.release();
+            if (staging != null) {
+                staging.release();
+            }
         }
         synchronized (lock) {
             for (int j = 0; j < run[1]; j++) {
