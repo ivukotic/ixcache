@@ -1,5 +1,5 @@
-# Sparse reads over WebDAV (multi-range and parallel GETs) against root://
-# vector reads, directly from origins; no cache is involved. Start with
+# Sparse reads over WebDAV (multi-range and parallel GETs) and root:// (vector
+# and parallel single reads), directly from origins; no cache is involved. Start with
 # bench/k8s/launch.sh webdav; see docs/benchmarking.md.
 #
 # The x509 sidecar makes the grid proxy from the xcache-cert-secret, as in
@@ -68,14 +68,24 @@ spec:
           imagePullPolicy: Always
           command: [webdav-ranges]
           args:
-            # <davs URL>[,<root URL>], repeatable. Ordinary production files:
-            # replace them when Rucio has deleted them.
-            - --target=davs://webdav.aglt2.org:2880/atlasdatadisk/rucio/mc20_13TeV/c5/4c/DAOD_PHYS.49688267._000087.pool.root.1,root://xrootd.aglt2.org:1094//atlasdatadisk/rucio/mc20_13TeV/c5/4c/DAOD_PHYS.49688267._000087.pool.root.1
-            - --target=davs://grid03.ge.infn.it:8443/webdav/atlasdatadisk/rucio/mc20_13TeV/00/00/log.53852307._025905.job.log.tgz.1
+            # A davs:// URL, a root:// URL or both (comma-separated), repeatable.
+            # Ordinary production files: replace them when Rucio has deleted them.
+            # AGLT2, dCache, 10 GB
+            - --target=davs://webdav.aglt2.org:2880/atlaslocalgroupdisk/rucio/mc23_13p6TeV/fb/78/AOD.45719120._000001.pool.root.1,root://xrootd.aglt2.org:1094//atlaslocalgroupdisk/rucio/mc23_13p6TeV/fb/78/AOD.45719120._000001.pool.root.1
+            # BNL, dCache, 11 GB
+            - --target=root://dcgftp.usatlas.bnl.gov:1094//pnfs/usatlas.bnl.gov/BNLT0D1/rucio/data24_13p6TeV/75/09/DAOD_LLP1.47616937._000556.pool.root.1
+            # Tokyo, the origin with the most opens, 10 GB
+            - --target=root://lcg-se01.icepp.jp:1094//dpm/icepp.jp/home/atlas/atlasdatadisk/rucio/mc23_13p6TeV/45/87/AOD.50093221._000001.pool.root.1
+            # Manchester, XRootD on CephFS, 17 GB
+            - --target=root://meitner.tier2.hep.manchester.ac.uk:1094//cephfs/experiments/atlas/atlasdatadisk/rucio/mc23_valid/68/cf/DAOD_JETM42.52705572._000006.pool.root.1
+            # GRIF, EOS, 10 GB
+            - --target=root://eos.grif.fr:1094//eos/grif/atlas/atlasdatadisk/rucio/mc23_13p6TeV/95/22/AOD.43691331._000001.pool.root.1
+            - --check=2,16,64,256
             - --ranges=1,16,64,256
             - --range-size=65536
-            - --parallel=8,32
-            - --repeats=20
+            - --parallel=32
+            - --root-parallel=32
+            - --repeats=10
             - --seed=__SEED__
           env:
             - name: X509_USER_PROXY

@@ -10,6 +10,8 @@ target it runs, against the origin directly (no cache involved):
            multi    one GET with all ranges (multipart/byteranges)
            par-N    one GET per range, over N keep-alive connections
            root     one kXR_readv through the XRootD Python bindings
+           root-reads-N  one kXR_read per range, N in flight on one connection
+           root-conns-N  one kXR_read per range, over N connections
 
 Every timed read uses new random offsets, so one method does not warm the
 origin's caches for the next, and the order of the methods rotates. Files stay
@@ -88,6 +90,36 @@ def tls_context():
     return ctx
 
 
+def parallel(slots, fn, items, one_each=False):
+    """Runs fn(slot, item) for all items, with one thread for each of the slots."""
+    results, errors = [None] * len(items), []
+    todo = iter(range(len(items)))
+    lock = threading.Lock()
+
+    def worker(slot):
+        while not errors:
+            with lock:
+                i = next(todo, None)
+            if i is None:
+                return
+            try:
+                results[i] = fn(slot, items[i])
+            except Exception as e:
+                errors.append(e)
+            if one_each:
+                return
+
+    threads = [threading.Thread(target=worker, args=(s,), daemon=True)
+               for s in range(min(slots, len(items)))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        raise errors[0]
+    return results
+
+
 # ------------------------------------------------------------------------ HTTP
 
 def parse_content_range(value):
@@ -154,7 +186,7 @@ class HttpFile:
         self.open_s = time.perf_counter() - t0
         self.slots[0] = (self.target, conn)
         # A busy cache has its connections up already: do not time handshakes.
-        self._parallel(lambda slot, _: self._conn(slot), list(range(conns)), one_each=True)
+        parallel(conns, lambda slot, _: self._conn(slot), list(range(conns)), one_each=True)
 
     def _connect(self, url):
         u = urllib.parse.urlsplit(url)
@@ -262,35 +294,6 @@ class HttpFile:
                 self.target, conn = self._resolve()
                 self.slots[slot] = (self.target, conn)
 
-    def _parallel(self, fn, items, one_each=False):
-        """Runs fn(slot, item) for all items, one thread per connection."""
-        results, errors = [None] * len(items), []
-        todo = iter(range(len(items)))
-        lock = threading.Lock()
-
-        def worker(slot):
-            while not errors:
-                with lock:
-                    i = next(todo, None)
-                if i is None:
-                    return
-                try:
-                    results[i] = fn(slot, items[i])
-                except Exception as e:
-                    errors.append(e)
-                if one_each:
-                    return
-
-        threads = [threading.Thread(target=worker, args=(s,), daemon=True)
-                   for s in range(min(len(self.slots), len(items)))]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        if errors:
-            raise errors[0]
-        return results
-
     def read_multi(self, ranges):
         spec = ",".join(f"{o}-{o + n - 1}" for o, n in ranges)
         limit = sum(n for _, n in ranges) + 1024 * len(ranges) + 65536
@@ -306,7 +309,7 @@ class HttpFile:
         def one(slot, r):
             ctype, crange, body = self._get(slot, f"{r[0]}-{r[0] + r[1] - 1}", r[1] + 65536)
             return pick([(parse_content_range(crange)[0], body)], [r])[0]
-        return self._parallel(one, ranges)
+        return parallel(len(self.slots), one, ranges)
 
     def close(self):
         for s in range(len(self.slots)):
@@ -315,14 +318,49 @@ class HttpFile:
 
 # ---------------------------------------------------------------------- XRootD
 
+def open_sockets(port):
+    """This process's established TCP connections to a remote port; None if unknown."""
+    try:
+        own = set()
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                own.add(os.readlink(f"/proc/self/fd/{fd}"))
+            except OSError:
+                pass  # closed meanwhile
+        n = 0
+        for table in ("/proc/self/net/tcp", "/proc/self/net/tcp6"):
+            if os.path.exists(table):
+                with open(table) as f:
+                    for line in list(f)[1:]:
+                        c = line.split()
+                        n += c[3] == "01" and int(c[2].rpartition(":")[2], 16) == port \
+                            and f"socket:[{c[9]}]" in own
+        return n
+    except OSError:
+        return None
+
+
 class RootFile:
-    def __init__(self, url, timeout):
+    """One file, opened once, or conns times over separate connections."""
+
+    def __init__(self, url, timeout, depth=1, conns=0):
         self.timeout = timeout
-        self.f = xrd.File()
+        self.depth = conns or depth  # single reads in flight
+        self.files = [xrd.File() for _ in range(conns or 1)]
+        # XrdCl shares a connection between files unless the user names differ.
+        urls = [re.sub(r"^(roots?://)(?:[^/@]*@)?", rf"\1ixb{i:03}@", url) for i in range(conns)] or [url]
         t0 = time.perf_counter()
-        self._ok(self.f.open(url, OpenFlags.READ, timeout=timeout))
-        self.size = self._ok(self.f.stat(timeout=timeout)).size
+        try:
+            parallel(len(urls), lambda _, i: self._ok(self.files[i].open(urls[i], OpenFlags.READ, timeout=timeout)),
+                     list(range(len(urls))))
+            self.size = self._ok(self.files[0].stat(timeout=timeout)).size
+        except BaseException:
+            self.close()
+            raise
         self.open_s = time.perf_counter() - t0
+        self.server = self.files[0].get_property("DataServer") or ""
+        port = self.server.rpartition(":")[2]
+        self.sockets = open_sockets(int(port)) if port.isdigit() else None
 
     @staticmethod
     def _ok(reply):
@@ -331,15 +369,25 @@ class RootFile:
             raise ReadError(status.message.strip())
         return value
 
-    def read(self, ranges):
-        info = self._ok(self.f.vector_read(chunks=ranges, timeout=self.timeout))
+    def read_vector(self, ranges):
+        info = self._ok(self.files[0].vector_read(chunks=ranges, timeout=self.timeout))
         out = [bytes(c.buffer) for c in info.chunks]
         if [len(b) for b in out] != [n for _, n in ranges]:
             raise ReadError("short vector read")
         return out
 
+    def read_parallel(self, ranges):
+        def one(slot, r):
+            data = self._ok(self.files[slot % len(self.files)].read(r[0], r[1], timeout=self.timeout))
+            if len(data) != r[1]:
+                raise ReadError("short read")
+            return data
+        return parallel(self.depth, one, ranges)
+
     def close(self):
-        self.f.close(timeout=self.timeout)
+        for f in self.files:
+            if f.is_open():
+                f.close(timeout=self.timeout)
 
 
 # ------------------------------------------------------------------------ runs
@@ -368,8 +416,10 @@ def attempt(fn, *args):
 
 def run_target(spec, a, ctx, rng):
     """Returns (summary lines, ok)."""
-    dav, _, root = spec.partition(",")
-    name = urllib.parse.urlsplit(dav).hostname
+    urls = spec.split(",")
+    root = next((u for u in urls if u.startswith("root")), None)
+    dav = next((u for u in urls if not u.startswith("root")), None)
+    name = urllib.parse.urlsplit(dav or root).hostname
     lines, ok = [f"=== {name}"], True
     files, methods = [], {}  # methods: name -> (file, read function)
 
@@ -384,19 +434,26 @@ def run_target(spec, a, ctx, rng):
         files.append(f)
         methods[label] = (f, getattr(f, read))
         emit(type="open", target=name, method=label, size=f.size, open_ms=round(f.open_s * 1e3, 1),
-             redirects=getattr(f, "redirects", None))
+             **({"redirects": f.redirects} if isinstance(f, HttpFile) else
+                {"server": f.server, "sockets": f.sockets}))
+        if label.startswith("root-conns-") and f.sockets is not None and f.sockets < f.depth:
+            lines.append(f"{label}: WARNING: only {f.sockets} connections to {f.server}")
 
     try:
-        add("multi", lambda: HttpFile(dav, 1, ctx, a.timeout), "read_multi")
-        for n in a.parallel:
-            add(f"par-{n}", lambda: HttpFile(dav, n, ctx, a.timeout), "read_parallel")
+        if dav:
+            add("multi", lambda: HttpFile(dav, 1, ctx, a.timeout), "read_multi")
+            for n in a.parallel:
+                add(f"par-{n}", lambda: HttpFile(dav, n, ctx, a.timeout), "read_parallel")
         if not root:
             lines.append("root: no root:// URL for this target")
         elif xrd is None:
             ok = False
             lines.append("root: skipped, the XRootD Python bindings are not installed")
         else:
-            add("root", lambda: RootFile(root, a.timeout), "read")
+            add("root", lambda: RootFile(root, a.timeout), "read_vector")
+            for n in a.root_parallel:
+                add(f"root-reads-{n}", lambda: RootFile(root, a.timeout, depth=n), "read_parallel")
+                add(f"root-conns-{n}", lambda: RootFile(root, a.timeout, conns=n), "read_parallel")
         if not methods:
             return lines, False
 
@@ -460,8 +517,10 @@ def run_target(spec, a, ctx, rng):
                          iter=i, ms=round(dt * 1e3, 2), **({"err": err} if err else {}))
 
         lines.append(f"\ntime of one vector read, {a.range_size} B per range, {a.repeats} repeats (ms)")
-        lines.append(f"  {'ranges':>6} {'method':8} {'median':>9} {'min':>9} {'max':>9} {'MB/s':>8} "
-                     f"{'vs root':>8} {'failed':>7}")
+        lines.append("  1st/2nd half: medians of the earlier and later repeats; a falling time suggests "
+                     "that the origin was caching the file")
+        lines.append(f"  {'ranges':>6} {'method':14} {'median':>9} {'1st half':>9} {'2nd half':>9} {'min':>9} "
+                     f"{'max':>9} {'MB/s':>8} {'vs root':>8} {'failed':>7}")
         for count in a.ranges:
             if not any(c == count for c, _ in times):
                 lines.append(f"  {count:6} file too small")
@@ -475,11 +534,14 @@ def run_target(spec, a, ctx, rng):
                 if failed and not (m == "multi" and refused and count >= min(refused)):
                     ok = False
                 if not ts:
-                    lines.append(f"  {count:6} {m:8} {'-':>9} {'-':>9} {'-':>9} {'-':>8} {'-':>8} {failed:7}")
+                    lines.append(f"  {count:6} {m:14}" + f" {'-':>9}" * 5 + f" {'-':>8} {'-':>8} {failed:7}")
                     continue
                 med = statistics.median(ts)
                 rel = f"{med / base:.2f}x" if base else "-"
-                lines.append(f"  {count:6} {m:8} {med * 1e3:9.1f} {min(ts) * 1e3:9.1f} {max(ts) * 1e3:9.1f} "
+                half = (len(ts) + 1) // 2
+                early, late = statistics.median(ts[:half]), statistics.median(ts[-half:])
+                lines.append(f"  {count:6} {m:14} {med * 1e3:9.1f} {early * 1e3:9.1f} {late * 1e3:9.1f} "
+                             f"{min(ts) * 1e3:9.1f} {max(ts) * 1e3:9.1f} "
                              f"{count * a.range_size / med / 1e6:8.1f} {rel:>8} {failed:7}")
         for m, (f, _) in methods.items():
             if isinstance(f, HttpFile) and (f.reconnects or f.lookups > 1):
@@ -501,12 +563,14 @@ def int_list(lo, hi):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--target", action="append", metavar="DAV_URL[,ROOT_URL]",
-                   help="file to read, repeatable (default: one dCache and one StoRM file)")
+    p.add_argument("--target", action="append", metavar="URL[,URL]",
+                   help="file to read, as a davs:// URL, a root:// URL or both, repeatable (default: one dCache and one StoRM file)")
     # 1024 elements is the kXR_readv limit.
     p.add_argument("--ranges", type=int_list(1, 1024), default=[1, 16, 64, 256], help="ranges per timed read")
     p.add_argument("--range-size", type=int, default=65536, help="bytes per timed range (ixcache block size)")
     p.add_argument("--parallel", type=int_list(1, 256), default=[8, 32], help="connection counts for par-N")
+    p.add_argument("--root-parallel", type=int_list(1, 256), default=[32],
+                   help="reads in flight for root-reads-N and connections for root-conns-N")
     p.add_argument("--repeats", type=int, default=20)
     p.add_argument("--check", type=int_list(1, 1024), default=[2, 16, 64, 256, 1024], help="ranges per check")
     p.add_argument("--check-size", type=int, default=4096)
