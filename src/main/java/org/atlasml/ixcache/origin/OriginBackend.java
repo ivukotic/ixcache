@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 
 import io.netty.buffer.ByteBuf;
@@ -70,17 +71,20 @@ public final class OriginBackend implements Backend, AutoCloseable {
     }
 
     /** An open file handle, valid only on its connection. */
-    record Handle(OriginConnection conn, int fh) {
+    record Handle(OriginPool.Lease lease, int fh) {
 
-        /** Closes the file at the origin and lets the connection go idle. */
+        OriginConnection conn() {
+            return lease.conn();
+        }
+
+        /** Closes the file at the origin and gives the connection back; later calls do nothing. */
         void release() {
-            conn.send(Requests.close(fh)).whenComplete((reply, e) -> {
-                if (reply != null) {
-                    reply.data().release();
-                }
-            });
-            if (conn.openFiles.decrementAndGet() == 0) {
-                conn.markIdle();
+            if (lease.release()) {
+                conn().send(Requests.close(fh)).whenComplete((reply, e) -> {
+                    if (reply != null) {
+                        reply.data().release();
+                    }
+                });
             }
         }
     }
@@ -96,7 +100,7 @@ public final class OriginBackend implements Backend, AutoCloseable {
         } catch (IllegalArgumentException e) {
             return CompletableFuture.failedFuture(e);
         }
-        return open(t, 0).thenApply(o -> new OriginFile(this, t, o.info(), o.handle()));
+        return open(t, false).thenApply(o -> new OriginFile(this, t, o.info(), o.handle()));
     }
 
     @Override
@@ -107,7 +111,8 @@ public final class OriginBackend implements Backend, AutoCloseable {
         } catch (IllegalArgumentException e) {
             return CompletableFuture.failedFuture(e);
         }
-        return follow(t, 0, (conn, target) -> conn.send(Requests.stat(target.pathAndCgi()))
+        return follow(t, 0, false, (lease, target) -> lease.conn().send(Requests.stat(target.pathAndCgi()))
+                .whenComplete((reply, e) -> lease.release())
                 .thenApply(reply -> {
                     try {
                         return parseStat(target, reply.data(), reply.data().readerIndex(),
@@ -118,9 +123,12 @@ public final class OriginBackend implements Backend, AutoCloseable {
                 }));
     }
 
-    /** Opens {@code t}, following redirects. */
-    CompletableFuture<Opened> open(Target t, int redirects) {
-        return follow(t, redirects, (conn, target) -> conn.send(Requests.open(target.pathAndCgi()))
+    /**
+     * Opens {@code t}, following redirects. A {@code spare} open fails with
+     * {@link OriginPool.NoSpareConnectionException} if it would have to share a connection.
+     */
+    CompletableFuture<Opened> open(Target t, boolean spare) {
+        return follow(t, 0, spare, (lease, target) -> lease.conn().send(Requests.open(target.pathAndCgi()))
                 .thenCompose(reply -> {
                     ByteBuf d = reply.data();
                     int fh;
@@ -134,13 +142,12 @@ public final class OriginBackend implements Backend, AutoCloseable {
                     } finally {
                         d.release();
                     }
-                    conn.openFiles.incrementAndGet();
-                    Handle h = new Handle(conn, fh);
+                    Handle h = new Handle(lease, fh);
                     if (info != null) {
                         return CompletableFuture.completedFuture(new Opened(h, info));
                     }
                     // The origin ignored kXR_retstat: ask separately.
-                    return conn.send(Requests.stat(target.pathAndCgi())).thenApply(r -> {
+                    return lease.conn().send(Requests.stat(target.pathAndCgi())).thenApply(r -> {
                         try {
                             return new Opened(h, parseStat(target, r.data(), r.data().readerIndex(),
                                     r.data().readableBytes()));
@@ -155,11 +162,18 @@ public final class OriginBackend implements Backend, AutoCloseable {
                 }));
     }
 
-    /** Runs {@code op} against {@code t}, retrying at each redirect target. */
-    private <T> CompletableFuture<T> follow(Target t, int redirects,
-            BiFunction<OriginConnection, Target, CompletableFuture<T>> op) {
-        return pool.acquire(t.host(), t.port())
-                .thenCompose(conn -> op.apply(conn, t))
+    /**
+     * Runs {@code op} against {@code t}, retrying at each redirect target. If it
+     * succeeds, releasing the connection is up to {@code op}.
+     */
+    private <T> CompletableFuture<T> follow(Target t, int redirects, boolean spare,
+            BiFunction<OriginPool.Lease, Target, CompletableFuture<T>> op) {
+        return pool.acquire(t.host(), t.port(), spare)
+                .thenCompose(lease -> op.apply(lease, t).whenComplete((v, e) -> {
+                    if (e != null) {
+                        lease.release();
+                    }
+                }))
                 .exceptionallyCompose(e -> {
                     Throwable cause = OriginConnection.unwrap(e);
                     if (cause instanceof RedirectException r) {
@@ -169,7 +183,7 @@ public final class OriginBackend implements Backend, AutoCloseable {
                         }
                         Target next = t.redirect(r);
                         log.debug("{} redirected to {}:{}", t, r.host, r.port);
-                        return follow(next, redirects + 1, op);
+                        return follow(next, redirects + 1, spare, op);
                     }
                     return CompletableFuture.failedFuture(cause);
                 });
@@ -230,6 +244,19 @@ public final class OriginBackend implements Backend, AutoCloseable {
      */
     public Optional<Instant> proxyExpiry() throws IOException {
         return gsi.proxyExpiry();
+    }
+
+    OriginConfig config() {
+        return cfg;
+    }
+
+    /** Connections to a server, for tests. */
+    int connections(String host, int port) {
+        return pool.size(host, port);
+    }
+
+    void schedule(Runnable task, long seconds) {
+        group.schedule(task, seconds, TimeUnit.SECONDS);
     }
 
     @Override

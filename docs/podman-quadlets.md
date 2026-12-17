@@ -424,6 +424,9 @@ and remove `IXCACHE_AUTH=none` from the environment file.
 | `IXCACHE_HIGH_WM` / `IXCACHE_LOW_WM` | `0.95` / `0.90` | Eviction watermarks, fractions of the size |
 | `IXCACHE_BLOCK_SIZE` | `64K` | Cache block size |
 | `IXCACHE_ORIGIN_TIMEOUT` | `120` | Origin request timeout, seconds |
+| `IXCACHE_ORIGIN_CONNS` | `100` | Most connections to one origin server (`host:port`). Files share connections only when all are in use |
+| `IXCACHE_ORIGIN_CONNS_PER_FILE` | `16` | Most connections one open file reads over; `1` turns parallel reads off |
+| `IXCACHE_ORIGIN_PARALLEL_RANGES` | `8` | Fewest missing ranges in a read for which a file uses more than one connection |
 | `IXCACHE_AUTH` | `none` | `none` or `gsi` |
 | `IXCACHE_HOSTCERT` / `IXCACHE_HOSTKEY` | `/etc/grid-security/hostcert.pem` / `hostkey.pem` | Host certificate for GSI |
 | `X509_USER_PROXY` | `/etc/proxy/x509up` (image) | Service proxy used towards origins; reloaded when it changes |

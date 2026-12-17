@@ -73,7 +73,7 @@ class HealthServerTest {
                 CacheConfig.defaults(dir.resolve("d1"), 3L << 30),
                 CacheConfig.defaults(dir.resolve("d2"), 5L << 30)));
         origin = new OriginBackend(new OriginConfig(Optional.of(proxy), ca, Duration.ofSeconds(3),
-                Duration.ofSeconds(10), 2, 8, 4, 2, Duration.ofMinutes(1)));
+                Duration.ofSeconds(10), 2, 8, 8, 4, 2, Duration.ofMinutes(1)));
 
         vps = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         vps.createContext("/liveness", ex -> {

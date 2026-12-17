@@ -63,8 +63,9 @@ NVMe store     Origin client (Netty)   pooled, multiplexed sessions per origin h
 
 - Supports multiple outstanding requests per connection, matched by stream ID.
   `xrdcp` keeps several chunk reads in flight.
-- Supports `kXR_readv`. A client vector read becomes at most one origin vector
-  read for the missing blocks. It is never split into serial reads.
+- Supports `kXR_readv`. The missing blocks of a client vector read are fetched with
+  vector reads. Many ranges are spread over several connections to the origin,
+  because origins serve the reads of one connection one after another.
 - `kXR_pgread`: in the spike, determine whether current clients require it.
   Either implement it (CRC32C per 4 kB page is cheap) or advertise a protocol
   level at which clients fall back to plain reads.

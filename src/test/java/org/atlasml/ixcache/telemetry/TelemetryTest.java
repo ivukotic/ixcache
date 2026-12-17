@@ -130,7 +130,7 @@ class TelemetryTest {
 
     private OriginBackend client() throws Exception {
         return new OriginBackend(new OriginConfig(Optional.empty(), dir.resolve("ca"), Duration.ofSeconds(3),
-                Duration.ofSeconds(10), 1, 8, 2, 2, Duration.ofMinutes(1)));
+                Duration.ofSeconds(10), 1, 1, 8, 2, 2, Duration.ofMinutes(1)));
     }
 
     private static String receive(DatagramSocket s) throws Exception {

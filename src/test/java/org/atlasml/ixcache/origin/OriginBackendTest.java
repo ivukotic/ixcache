@@ -59,7 +59,7 @@ class OriginBackendTest {
         origin = XrootdServer.start(new ServerConfig(0, ServerConfig.Auth.NONE, null, null, dir.resolve("ca"),
                 Optional.empty()), new LocalBackend(dir.resolve("export"), io));
         backend = new OriginBackend(new OriginConfig(Optional.empty(), dir.resolve("ca"),
-                Duration.ofSeconds(5), Duration.ofSeconds(20), 2, 8, 4, 2, Duration.ofMinutes(1)));
+                Duration.ofSeconds(5), Duration.ofSeconds(20), 2, 8, 8, 4, 2, Duration.ofMinutes(1)));
         url = "/root://127.0.0.1:" + origin.localAddress().getPort() + "//data/f.bin";
     }
 

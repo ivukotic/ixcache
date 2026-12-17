@@ -254,7 +254,7 @@ class CachingBackendTest {
 
     private OriginConfig originConfig() {
         return new OriginConfig(Optional.empty(), dir.resolve("ca"), Duration.ofSeconds(3),
-                Duration.ofSeconds(20), 2, 8, 4, 2, Duration.ofMinutes(1));
+                Duration.ofSeconds(20), 2, 8, 8, 4, 2, Duration.ofMinutes(1));
     }
 
     private static Throwable unwrap(Throwable t) {

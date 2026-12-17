@@ -132,14 +132,15 @@ bench/k8s/launch.sh webdav
 kubectl -n ixcache logs -f -c ixbench job/ixbench-webdav-<run>
 ```
 
-ixcache reads only from `root://` origins and sends the missing blocks of a request
-as vector reads. This test (`bench/webdav_ranges.py`, `webdav-ranges` in the image)
+ixcache reads only from `root://` origins, with vector reads. Since this test showed
+that origins serve the reads of one connection one after another, it spreads reads of
+many ranges over several connections (`IXCACHE_ORIGIN_CONNS_PER_FILE`). This test (`bench/webdav_ranges.py`, `webdav-ranges` in the image)
 compares that with other ways to do the same sparse reads. It reads directly from the origins, not through a cache, and needs
 no Elasticsearch. For the same file it compares:
 
 - `multi`: one GET with all ranges (a `multipart/byteranges` reply)
 - `par-32`: one GET per range over 32 keep-alive connections (`--parallel`)
-- `root`: one XRootD vector read, as ixcache does now
+- `root`: one XRootD vector read, as ixcache does for few ranges
 - `root-reads-32`: one XRootD read per range, 32 in flight on one connection
   (`--root-parallel`)
 - `root-conns-32`: one XRootD read per range over 32 connections, each with its own

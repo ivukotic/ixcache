@@ -69,9 +69,6 @@ final class OriginConnection {
     private final OriginConfig cfg;
     private final Channel channel;
     private final AtomicInteger outstanding = new AtomicInteger();
-    /** Files open through this connection; their handles are valid only here. */
-    final AtomicInteger openFiles = new AtomicInteger();
-    private volatile long idleSinceNanos = System.nanoTime();
 
     // Event loop only.
     private final Map<Integer, Pending> pending = new HashMap<>();
@@ -353,9 +350,7 @@ final class OriginConnection {
     }
 
     private void settled() {
-        if (outstanding.decrementAndGet() == 0) {
-            idleSinceNanos = System.nanoTime();
-        }
+        outstanding.decrementAndGet();
     }
 
     private static void releaseData(Pending p) {
@@ -390,15 +385,6 @@ final class OriginConnection {
     /** Requests waiting for a reply. */
     int outstanding() {
         return outstanding.get();
-    }
-
-    /** Nanoseconds since the connection last had nothing to do, or 0 if it is busy. */
-    long idleNanos() {
-        return outstanding.get() > 0 || openFiles.get() > 0 ? 0 : System.nanoTime() - idleSinceNanos;
-    }
-
-    void markIdle() {
-        idleSinceNanos = System.nanoTime();
     }
 
     void close() {
