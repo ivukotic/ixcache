@@ -63,7 +63,28 @@ class RequestPathTest {
     @Test
     void rejectsPathsWithoutOrigin() {
         assertThrows(IllegalArgumentException.class, () -> RequestPath.parse("/store/data/file.root"));
-        assertThrows(IllegalArgumentException.class, () -> RequestPath.parse("/http://h//f"));
+        assertThrows(IllegalArgumentException.class, () -> RequestPath.parse("/gsiftp://h//f"));
         assertThrows(IllegalArgumentException.class, () -> RequestPath.parse("/root://h"));
+    }
+
+    @Test
+    void parsesHttpOrigins() {
+        RequestPath p = RequestPath.parse(
+                "/https://gridftp.atlas-swt2.org:1094/xrd/atlaslocalgroupdisk/rucio/data25_13p6TeV/04/e5/DAOD_PHYSLITE.46959278._000491.pool.root.1");
+        assertEquals("https", p.scheme());
+        assertEquals(1094, p.port());
+        assertEquals("/xrd/atlaslocalgroupdisk/rucio/data25_13p6TeV/04/e5/DAOD_PHYSLITE.46959278._000491.pool.root.1", p.path());
+        assertEquals(true, p.isHttp());
+        assertEquals("https://gridftp.atlas-swt2.org:1094/xrd/atlaslocalgroupdisk/rucio/data25_13p6TeV/04/e5/DAOD_PHYSLITE.46959278._000491.pool.root.1",
+                p.originUrl());
+        // same Rucio file as over root://, so the same cache entry
+        assertEquals(RequestPath.parse(
+                "/root://gridftp.atlas-swt2.org:1094//xrd/atlaslocalgroupdisk/rucio/data25_13p6TeV/04/e5/DAOD_PHYSLITE.46959278._000491.pool.root.1").cacheKey(),
+                p.cacheKey());
+        assertEquals(443, RequestPath.parse("/davs://webdav.example.org/pnfs/x").port());
+        assertEquals(80, RequestPath.parse("/dav:/webdav.example.org/pnfs/x").port());
+        assertEquals(443, RequestPath.parse("/HTTPS://webdav.example.org/pnfs/x").port());
+        assertEquals(false, RequestPath.parse("/roots://h//x").isHttp());
+        assertThrows(IllegalArgumentException.class, () -> RequestPath.parse("/ftp://h/x"));
     }
 }

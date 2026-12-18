@@ -11,7 +11,8 @@ import java.util.Optional;
 import org.atlasml.ixcache.cache.CacheKey;
 
 /**
- * A client open path of the form {@code /root://origin[:port]//path[?opaque]}.
+ * A client open path of the form {@code /root://origin[:port]//path[?opaque]}, or with
+ * an HTTP(S) origin, {@code /https://origin[:port]/path[?opaque]}.
  *
  * <p>The origin is taken from the embedded URL. The opaque (CGI) part is kept so
  * it can be forwarded to the origin, but it never takes part in the cache key.
@@ -20,8 +21,25 @@ public record RequestPath(String scheme, String host, int port, String path, Str
 
     public static final int DEFAULT_PORT = 1094;
 
+    /** Origin schemes: XRootD, and HTTP(S)/WebDAV ({@code dav}, {@code davs} are aliases of {@code http}, {@code https}). */
+    public static final java.util.Set<String> SCHEMES = java.util.Set.of("root", "roots", "http", "https", "dav", "davs");
+
+    /** Default port of {@code scheme}. */
+    public static int defaultPort(String scheme) {
+        return switch (scheme) {
+            case "https", "davs" -> 443;
+            case "http", "dav" -> 80;
+            default -> DEFAULT_PORT;
+        };
+    }
+
+    /** Whether the origin is read over HTTP(S). */
+    public boolean isHttp() {
+        return !scheme.equals("root") && !scheme.equals("roots");
+    }
+
     public RequestPath {
-        if (!scheme.equals("root") && !scheme.equals("roots")) {
+        if (!SCHEMES.contains(scheme)) {
             throw new IllegalArgumentException("unsupported scheme: " + scheme);
         }
         if (host.isEmpty()) {
@@ -44,7 +62,7 @@ public record RequestPath(String scheme, String host, int port, String path, Str
         if (schemeEnd < 0) {
             throw new IllegalArgumentException("path does not embed an origin URL: " + clientPath);
         }
-        String scheme = s.substring(0, schemeEnd);
+        String scheme = s.substring(0, schemeEnd).toLowerCase(java.util.Locale.ROOT);
         String rest = s.substring(schemeEnd + 1).replaceFirst("^/+", "");
 
         int slash = rest.indexOf('/');
@@ -63,7 +81,7 @@ public record RequestPath(String scheme, String host, int port, String path, Str
         String path = pathAndQuery.startsWith("/") ? pathAndQuery : "/" + pathAndQuery;
 
         String host;
-        int port = DEFAULT_PORT;
+        int port = defaultPort(scheme);
         try {
             URI uri = new URI(null, authority, null, null, null);
             host = uri.getHost();
@@ -79,9 +97,9 @@ public record RequestPath(String scheme, String host, int port, String path, Str
         return new RequestPath(scheme, host, port, path, opaque);
     }
 
-    /** Origin URL without opaque data, e.g. {@code root://host:1094//path}. */
+    /** Origin URL without opaque data, e.g. {@code root://host:1094//path} or {@code https://host:443/path}. */
     public String originUrl() {
-        return scheme + "://" + host + ":" + port + "/" + path;
+        return scheme + "://" + host + ":" + port + (isHttp() ? "" : "/") + path;
     }
 
     /**

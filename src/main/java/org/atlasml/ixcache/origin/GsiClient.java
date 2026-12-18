@@ -74,6 +74,16 @@ final class GsiClient {
         this.loader = new CredentialLoader(props, validator);
     }
 
+    /** The service proxy, if one is configured. */
+    Optional<ProxyCredential> proxy() {
+        return proxy;
+    }
+
+    /** Trust for TLS to origins: the grid CA directory, as for GSI. */
+    javax.net.ssl.X509TrustManager trustManager() {
+        return new eu.emi.security.authn.x509.helpers.ssl.SSLTrustManager(validator);
+    }
+
     /** Expiry of the service proxy (re-read if its file changed), or empty if none is configured. */
     Optional<Instant> proxyExpiry() throws IOException {
         if (proxy.isEmpty()) {

@@ -21,7 +21,7 @@ with local NVMe. Requirements are in `README.md`:
 | Origin auth | One service proxy read from `X509_USER_PROXY`; reloaded when the file changes |
 | Client auth | `IXCACHE_AUTH`: `none` (default, as native XCache: no client authentication) or `gsi` (mandatory GSI; any valid certificate/proxy is accepted, no VOMS or other authorization check; needs a host certificate matching the name clients use). Identity is used only for logging; no per-user origin identity |
 | Tokens | Out of scope for v1; keep the auth layer pluggable so they can be added |
-| Origin selection | Taken from the embedded URL (`root://cache//root://origin//path`); no replica discovery or failover in v1 |
+| Origin selection | Taken from the embedded URL (`root://cache//root://origin//path`, or an HTTP(S)/WebDAV origin: `root://cache//https://origin/path`, also `davs://`, `http://`, `dav://`); no replica discovery or failover in v1 |
 | Cache key | Rucio `scope:name` when the path matches the deterministic Rucio layout, otherwise origin host, port and path |
 | Block size | Configurable, 64 kB default; tuned up to ~512 kB |
 | Eviction | File-level LRU between configurable high and low watermarks |

@@ -30,7 +30,8 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Reads files from the origin named in the client path
- * ({@code /root://origin//path}), with no caching. Redirects are followed;
+ * ({@code /root://origin//path}, or over HTTP(S) {@code /https://origin/path}
+ * and {@code /davs://origin/path}, see {@link HttpOrigin}), with no caching. Redirects are followed;
  * origin errors reach the client with the origin's error code.
  */
 public final class OriginBackend implements Backend, AutoCloseable {
@@ -41,6 +42,7 @@ public final class OriginBackend implements Backend, AutoCloseable {
     private final EventLoopGroup group;
     private final OriginPool pool;
     private final GsiClient gsi;
+    private final HttpOrigin http;
 
     public OriginBackend(OriginConfig cfg) throws FileNotFoundException {
         this.cfg = cfg;
@@ -48,6 +50,7 @@ public final class OriginBackend implements Backend, AutoCloseable {
                 new DefaultThreadFactory("ixcache-origin", true));
         this.gsi = new GsiClient(cfg);
         this.pool = new OriginPool(group, cfg, gsi);
+        this.http = new HttpOrigin(cfg, gsi.proxy(), gsi.trustManager());
         if (cfg.proxy().isEmpty()) {
             log.warn("X509_USER_PROXY is not set: only origins that need no authentication will work");
         }
@@ -96,6 +99,10 @@ public final class OriginBackend implements Backend, AutoCloseable {
     public CompletableFuture<OpenFile> open(String path, String opaque) {
         Target t;
         try {
+            RequestPath rp = RequestPath.parse(path);
+            if (rp.isHttp()) {
+                return http.open(rp, joinCgi(rp.opaque(), forwardable(opaque)));
+            }
             t = target(path, opaque);
         } catch (IllegalArgumentException e) {
             return CompletableFuture.failedFuture(e);
@@ -107,6 +114,10 @@ public final class OriginBackend implements Backend, AutoCloseable {
     public CompletableFuture<FileInfo> stat(String path, String opaque) {
         Target t;
         try {
+            RequestPath rp = RequestPath.parse(path);
+            if (rp.isHttp()) {
+                return http.stat(rp, joinCgi(rp.opaque(), forwardable(opaque)));
+            }
             t = target(path, opaque);
         } catch (IllegalArgumentException e) {
             return CompletableFuture.failedFuture(e);
@@ -261,6 +272,7 @@ public final class OriginBackend implements Backend, AutoCloseable {
 
     @Override
     public void close() {
+        http.close();
         pool.close();
         group.shutdownGracefully();
     }
