@@ -65,7 +65,7 @@ final class HttpOrigin implements AutoCloseable {
         try {
             SSLContext ctx = SSLContext.getInstance("TLS");
             KeyManager[] keys = proxy.map(p -> new KeyManager[] {new ProxyKeyManager(p)}).orElse(null);
-            ctx.init(keys, new TrustManager[] {trust}, null);
+            ctx.init(keys, new TrustManager[] {new GridOrPublicTrust(trust)}, null);
             this.tls = ctx.getSocketFactory();
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("cannot set up TLS for HTTP origins", e);
@@ -160,6 +160,14 @@ final class HttpOrigin implements AutoCloseable {
                     u = next;
                     continue;
                 }
+                String type = r.header("content-type");
+                if ((s == 200 || s == 206) && type != null
+                        && type.toLowerCase(java.util.Locale.ROOT).startsWith("text/html")) {
+                    // e.g. a CERNBox or dCache web-interface URL instead of the file's own URL
+                    throw new XrootdException(kXR_IOError, "origin " + u.getScheme() + "://" + u.getAuthority()
+                            + u.getRawPath() + " returned a web page (text/html), not file data: "
+                            + "is this the URL of a web interface?");
+                }
                 long size;
                 if (s == 206) {
                     size = totalFromContentRange(u, r.header("content-range"));
@@ -189,7 +197,12 @@ final class HttpOrigin implements AutoCloseable {
     }
 
     HttpConnection connect(URI u) throws IOException {
-        return HttpConnection.open(u, tls, cfg.connectTimeout(), cfg.requestTimeout());
+        try {
+            return HttpConnection.open(u, tls, cfg.connectTimeout(), cfg.requestTimeout());
+        } catch (IOException e) {
+            throw new IOException("cannot connect to origin " + u.getScheme() + "://" + u.getAuthority() + ": "
+                    + e.getMessage(), e);
+        }
     }
 
     interface Call<T> {
@@ -277,8 +290,9 @@ final class HttpOrigin implements AutoCloseable {
         if (e instanceof XrootdIOException x) {
             return x.xrootd();
         }
-        if (e instanceof HttpStatusException h) {
-            return new XrootdException(kXR_IOError, h.getMessage());
+        if (e instanceof IOException io && !(e instanceof NoSuchFileException) && io.getMessage() != null) {
+            // Origin errors name the origin, not paths on this host: safe to pass on.
+            return new XrootdException(kXR_IOError, io.getMessage());
         }
         return e;
     }
@@ -315,6 +329,64 @@ final class HttpOrigin implements AutoCloseable {
     @Override
     public void close() {
         executor.shutdownNow();
+    }
+
+    /**
+     * Trusts server certificates from the grid CA directory (IGTF) and, failing
+     * that, the JDK's public CAs: some WebDAV servers (CERNBox, EOS web) use
+     * public certificates. Host names are checked by TLS itself.
+     */
+    private static final class GridOrPublicTrust implements X509TrustManager {
+        private final X509TrustManager grid;
+        private final X509TrustManager pub;
+
+        GridOrPublicTrust(X509TrustManager grid) {
+            this.grid = grid;
+            X509TrustManager p = null;
+            try {
+                javax.net.ssl.TrustManagerFactory f = javax.net.ssl.TrustManagerFactory.getInstance(
+                        javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+                f.init((java.security.KeyStore) null);
+                for (TrustManager t : f.getTrustManagers()) {
+                    if (t instanceof X509TrustManager x) {
+                        p = x;
+                    }
+                }
+            } catch (GeneralSecurityException e) {
+                log.warn("JDK CA certificates unavailable, trusting only the grid CAs: {}", e.toString());
+            }
+            this.pub = p;
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType)
+                throws java.security.cert.CertificateException {
+            try {
+                grid.checkServerTrusted(chain, authType);
+            } catch (java.security.cert.CertificateException e) {
+                if (pub == null) {
+                    throw e;
+                }
+                try {
+                    pub.checkServerTrusted(chain, authType);
+                } catch (java.security.cert.CertificateException e2) {
+                    e2.addSuppressed(e);
+                    throw new java.security.cert.CertificateException(
+                            "server certificate not issued by a grid or public CA: " + e.getMessage(), e2);
+                }
+            }
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType)
+                throws java.security.cert.CertificateException {
+            throw new java.security.cert.CertificateException("not a server");
+        }
+
+        @Override
+        public X509Certificate[] getAcceptedIssuers() {
+            return new X509Certificate[0];
+        }
     }
 
     /**

@@ -90,6 +90,10 @@ class HttpOriginTest {
         });
         server.createContext("/plain/f.bin", ex -> serveRange(ex, content));
         server.createContext("/norange/f.bin", ex -> send(ex, 200, content, null));
+        server.createContext("/html/f.bin", ex -> {
+            ex.getResponseHeaders().add("Content-Type", "text/html");
+            serveRange(ex, "<html>web app</html>".getBytes());
+        });
         server.createContext("/denied/f.bin", ex -> send(ex, 403, "<h1>Forbidden</h1>".getBytes(), null));
         server.start();
 
@@ -220,6 +224,23 @@ class HttpOriginTest {
                 () -> backend.open("/http://" + base + "/norange/f.bin", "").get(30, TimeUnit.SECONDS));
         XrootdException x = assertInstanceOf(XrootdException.class, cause(e));
         assertTrue(x.getMessage().contains("ignores Range"), x.getMessage());
+    }
+
+    @Test
+    void webPageIsNotFileData() {
+        ExecutionException e = assertThrows(ExecutionException.class,
+                () -> backend.open("/http://" + base + "/html/f.bin", "").get(30, TimeUnit.SECONDS));
+        XrootdException x = assertInstanceOf(XrootdException.class, cause(e));
+        assertTrue(x.getMessage().contains("web page"), x.getMessage());
+    }
+
+    @Test
+    void connectionFailureNamesOrigin() {
+        // https to a plain-HTTP server: the TLS handshake fails
+        ExecutionException e = assertThrows(ExecutionException.class,
+                () -> backend.open("/https://" + base + "/plain/f.bin", "").get(30, TimeUnit.SECONDS));
+        XrootdException x = assertInstanceOf(XrootdException.class, cause(e));
+        assertTrue(x.getMessage().contains("cannot connect to origin https://" + base), x.getMessage());
     }
 
     @Test
