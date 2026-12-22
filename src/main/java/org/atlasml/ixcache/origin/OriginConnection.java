@@ -29,7 +29,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.CompositeByteBuf;
+import io.netty.buffer.PooledByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -63,6 +65,12 @@ final class OriginConnection {
     /** Largest reply frame accepted; ixcache never asks for more than this in one request. */
     static final int MAX_FRAME = 64 * 1024 * 1024 + 8;
     private static final int MAX_WAIT_SECONDS = 60;
+    /**
+     * Replies are received into heap buffers. They are kept until a whole reply has
+     * arrived and then copied to heap anyway; in direct memory, the replies of all
+     * outstanding requests would count against the limit that serves clients.
+     */
+    static final ByteBufAllocator ALLOCATOR = new PooledByteBufAllocator(false);
 
     final String host;
     final int port;
@@ -115,6 +123,7 @@ final class OriginConnection {
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, (int) cfg.connectTimeout().toMillis())
                 .option(ChannelOption.TCP_NODELAY, true)
                 .option(ChannelOption.SO_KEEPALIVE, true)
+                .option(ChannelOption.ALLOCATOR, ALLOCATOR)
                 .handler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel ch) {

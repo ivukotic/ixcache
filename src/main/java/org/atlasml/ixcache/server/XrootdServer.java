@@ -7,11 +7,13 @@ import static org.dcache.xrootd.protocol.XrootdProtocol.kXR_isServer;
 import java.io.FileNotFoundException;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.TimeUnit;
 
 import eu.emi.security.authn.x509.X509CertChainValidator;
 import io.netty.bootstrap.ServerBootstrap;
@@ -26,6 +28,7 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.Future;
+import io.netty.util.internal.PlatformDependent;
 import org.atlasml.ixcache.gsi.GsiProperties;
 import org.atlasml.ixcache.telemetry.Telemetry;
 import org.dcache.xrootd.core.XrootdDecoder;
@@ -56,11 +59,12 @@ public final class XrootdServer implements AutoCloseable {
 
     private final EventLoopGroup boss = new NioEventLoopGroup(1);
     private final EventLoopGroup workers = new NioEventLoopGroup();
-    /** Bytes of reads requested by all clients and not sent yet (see ClientHandler). */
-    private final AtomicLong pendingBytes = new AtomicLong();
+    /** Bytes of reads all clients may have started and not yet sent (see ClientHandler). */
+    private final ReadBudget reads;
     private Channel channel;
 
-    private XrootdServer() {
+    private XrootdServer(long readMemory) {
+        reads = new ReadBudget(readMemory);
     }
 
     /** Adds the login (and authentication) handler for one connection. */
@@ -88,7 +92,15 @@ public final class XrootdServer implements AutoCloseable {
         };
         log.info("client authentication: {}", cfg.auth().name().toLowerCase(Locale.ROOT));
 
-        XrootdServer s = new XrootdServer();
+        long readMemory = cfg.readMemoryOrDefault();
+        long direct = PlatformDependent.maxDirectMemory();
+        if (readMemory > direct) {
+            log.warn("client reads may use {} bytes, more than the {} bytes of direct memory: "
+                    + "lower IXCACHE_READ_MEMORY or raise -XX:MaxDirectMemorySize", readMemory, direct);
+        } else {
+            log.info("client reads may use {} of {} bytes of direct memory", readMemory, direct);
+        }
+        XrootdServer s = new XrootdServer(readMemory);
         try {
             s.channel = new ServerBootstrap()
                     .group(s.boss, s.workers)
@@ -101,7 +113,7 @@ public final class XrootdServer implements AutoCloseable {
                     .childHandler(new ChannelInitializer<SocketChannel>() {
                         @Override
                         protected void initChannel(SocketChannel ch) {
-                            initPipeline(ch.pipeline(), login, backend, cfg.site(), telemetry, s.pendingBytes);
+                            initPipeline(ch.pipeline(), login, backend, cfg.site(), telemetry, s.reads);
                         }
                     })
                     .bind(new InetSocketAddress(cfg.port())).sync().channel();
@@ -152,12 +164,12 @@ public final class XrootdServer implements AutoCloseable {
     }
 
     private static void initPipeline(ChannelPipeline p, LoginStage login, Backend backend,
-            Optional<String> site, Telemetry telemetry, AtomicLong pendingBytes) {
+            Optional<String> site, Telemetry telemetry, ReadBudget reads) {
         // Per-connection state: the session and client handlers share one TLSSessionInfo.
         TLSSessionInfo tls = new TLSSessionInfo(new ServerProtocolFlags(kXR_isServer));
         SigningPolicy signing = new SigningPolicy();
 
-        ClientHandler client = new ClientHandler(backend, site, telemetry, pendingBytes);
+        ClientHandler client = new ClientHandler(backend, site, telemetry, reads);
         client.setTlsSessionInfo(tls);
         client.setSigningPolicy(signing);
 
@@ -178,24 +190,42 @@ public final class XrootdServer implements AutoCloseable {
     }
 
     /**
-     * True if every client event loop runs a trivial task within {@code timeout}:
-     * a blocked or deadlocked loop would stall all its connections.
+     * How many client event loops failed to run a trivial task within
+     * {@code timeout}: a blocked or deadlocked loop stalls all its connections.
+     * All of them, while the server shuts down.
      */
-    public boolean eventLoopsResponsive(Duration timeout) {
-        if (workers.isShuttingDown()) {
-            return false;
-        }
-        try {
-            for (EventExecutor loop : workers) {
-                Future<?> f = loop.submit(() -> { });
-                if (!f.awaitUninterruptibly(timeout.toMillis()) || !f.isSuccess()) {
-                    return false;
-                }
+    public int unresponsiveEventLoops(Duration timeout) {
+        return unresponsive(workers, workers.isShuttingDown(), timeout);
+    }
+
+    /**
+     * Gives every loop the task at once and waits for all of them against one
+     * deadline, so the check takes at most {@code timeout} however many loops
+     * there are. Waiting for each loop in turn could take the timeout times the
+     * number of loops, long past the probe's own timeout.
+     */
+    static int unresponsive(Iterable<EventExecutor> loops, boolean shuttingDown, Duration timeout) {
+        List<Future<?>> probes = new ArrayList<>();
+        int stuck = 0;
+        for (EventExecutor loop : loops) {
+            if (shuttingDown) {
+                stuck++;
+                continue;
             }
-        } catch (RejectedExecutionException e) {
-            return false;
+            try {
+                probes.add(loop.submit(() -> { }));
+            } catch (RejectedExecutionException e) {
+                stuck++;
+            }
         }
-        return true;
+        long deadline = System.nanoTime() + timeout.toNanos();
+        for (Future<?> f : probes) {
+            long left = Math.max(0, deadline - System.nanoTime());
+            if (!f.awaitUninterruptibly(left, TimeUnit.NANOSECONDS) || !f.isSuccess()) {
+                stuck++;
+            }
+        }
+        return stuck;
     }
 
     @Override

@@ -85,9 +85,9 @@ public final class Health {
         List<Check> out = new ArrayList<>();
         out.add(new Check("xrootd", server.isListening(),
                 server.isListening() ? "listening on " + server.localAddress().getPort() : "not listening"));
-        boolean responsive = server.eventLoopsResponsive(LOOP_TIMEOUT);
-        out.add(new Check("event-loops", responsive,
-                responsive ? "responsive" : "a network thread did not respond within " + LOOP_TIMEOUT.toSeconds() + "s"));
+        int stuck = server.unresponsiveEventLoops(LOOP_TIMEOUT);
+        out.add(new Check("event-loops", stuck == 0, stuck == 0 ? "responsive"
+                : stuck + " network thread(s) did not respond within " + LOOP_TIMEOUT.toSeconds() + "s"));
         return out;
     }
 

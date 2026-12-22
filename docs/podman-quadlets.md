@@ -427,6 +427,7 @@ and remove `IXCACHE_AUTH=none` from the environment file.
 | `IXCACHE_ORIGIN_CONNS` | `100` | Most connections to one origin server (`host:port`). Files share connections only when all are in use |
 | `IXCACHE_ORIGIN_CONNS_PER_FILE` | `16` | Most connections one open file reads over; `1` turns parallel reads off |
 | `IXCACHE_ORIGIN_PARALLEL_RANGES` | `8` | Fewest missing ranges in a read for which a file uses more than one connection |
+| `IXCACHE_READ_MEMORY` | `50%` | Bytes of client reads served at once, all clients together (bytes, with K/M/G/T, or a percentage of `-XX:MaxDirectMemorySize`). Replies are assembled in direct memory; further reads wait |
 | `IXCACHE_AUTH` | `none` | `none` or `gsi` |
 | `IXCACHE_HOSTCERT` / `IXCACHE_HOSTKEY` | `/etc/grid-security/hostcert.pem` / `hostkey.pem` | Host certificate for GSI |
 | `X509_USER_PROXY` | `/etc/proxy/x509up` (image) | Service proxy used towards origins; reloaded when it changes |

@@ -104,7 +104,7 @@ public record CacheConfig(
     }
 
     /** Parses {@code 1048576}, {@code 64k}, {@code 500G}, {@code 2T} (powers of 1024). */
-    static long parseBytes(String s) {
+    public static long parseBytes(String s) {
         String t = s.trim().toUpperCase(Locale.ROOT);
         if (t.endsWith("B")) {
             t = t.substring(0, t.length() - 1);

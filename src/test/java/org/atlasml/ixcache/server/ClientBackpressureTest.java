@@ -9,11 +9,11 @@ import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicLong;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -22,37 +22,98 @@ import org.atlasml.ixcache.cache.Range;
 import org.dcache.xrootd.protocol.XrootdProtocol;
 import org.dcache.xrootd.protocol.messages.OpenRequest;
 import org.dcache.xrootd.protocol.messages.ReadRequest;
+import org.dcache.xrootd.protocol.messages.ReadVRequest;
 import org.dcache.xrootd.security.SigningPolicy;
 import org.dcache.xrootd.security.TLSSessionInfo;
 import org.dcache.xrootd.util.ServerProtocolFlags;
 import org.junit.jupiter.api.Test;
 
-/** When a client connection stops reading requests. */
+/** When a client connection stops reading requests, and when reads wait for memory. */
 class ClientBackpressureTest {
 
+    static final int READ = 1000;
+
+    /** Backend reads started and not finished, oldest first. */
     final Deque<CompletableFuture<List<ByteBuffer>>> reads = new ArrayDeque<>();
-    final AtomicLong pendingAll = new AtomicLong();
+    /** Room for two reads at a time. */
+    final ReadBudget budget = new ReadBudget(2 * READ);
 
     @Test
     void severalReadsAtOnceWhileMemoryIsFree() {
         EmbeddedChannel ch = connect();
         read(ch);
+        read(ch);
         assertTrue(ch.config().isAutoRead());
-        assertEquals(1000, pendingAll.get());
+        assertEquals(2, reads.size());
+        assertEquals(2 * READ, budget.used());
         finishRead(ch);
-        assertEquals(0, pendingAll.get());
+        finishRead(ch);
+        assertEquals(0, budget.used());
     }
 
     @Test
-    void oneReadAtATimeWhenAllClientsTogetherHaveTooMuchPending() {
+    void connectionStopsReadingRequestsPastItsOwnLimit() {
         EmbeddedChannel ch = connect();
-        pendingAll.set(ClientHandler.MAX_PENDING_BYTES_ALL);
-        assertTrue(ch.config().isAutoRead());
-        read(ch);
+        readBytes(ch, (int) ClientHandler.MAX_PENDING_BYTES);
         assertFalse(ch.config().isAutoRead());
-        finishRead(ch);
-        assertTrue(ch.config().isAutoRead(), "must go on although others still have much pending");
-        assertEquals(ClientHandler.MAX_PENDING_BYTES_ALL, pendingAll.get());
+    }
+
+    @Test
+    void manyClientsCannotStartMoreThanTheBudget() {
+        // Each connection has nothing pending; before, each could add one read past the limit.
+        List<EmbeddedChannel> chs = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            EmbeddedChannel ch = connect();
+            read(ch);
+            assertTrue(ch.config().isAutoRead(), "a waiting read holds no memory");
+            chs.add(ch);
+        }
+        assertEquals(2, reads.size());
+        assertEquals(2 * READ, budget.used());
+        assertEquals(8, budget.waiting());
+
+        int finished = 0;
+        while (!reads.isEmpty()) {
+            finishRead(chs.get(finished++));
+            chs.forEach(EmbeddedChannel::runPendingTasks); // waiting reads start on their own loops
+            assertTrue(budget.used() <= 2 * READ);
+        }
+        assertEquals(10, finished);
+        assertEquals(0, budget.used());
+        assertEquals(0, budget.waiting());
+    }
+
+    @Test
+    void vectorReadsWaitToo() {
+        EmbeddedChannel a = connect();
+        EmbeddedChannel b = connect();
+        readv(a, 2);
+        readv(b, 2);
+        assertEquals(1, reads.size(), "one vector read fills the budget");
+        finishRead(a);
+        b.runPendingTasks();
+        assertEquals(1, reads.size());
+        finishRead(b);
+        assertEquals(0, budget.used());
+    }
+
+    @Test
+    void closedClientGivesUpItsWaitingRead() {
+        EmbeddedChannel a = connect();
+        EmbeddedChannel b = connect();
+        EmbeddedChannel c = connect();
+        read(a);
+        read(a);
+        read(b);
+        read(c);
+        assertEquals(2, budget.waiting());
+        b.close();
+        assertEquals(1, budget.waiting());
+        finishRead(a);
+        b.runPendingTasks();
+        c.runPendingTasks();
+        assertEquals(2, reads.size(), "a's second read and c's, not b's");
+        assertEquals(2 * READ, budget.used());
     }
 
     @Test
@@ -61,7 +122,7 @@ class ClientBackpressureTest {
         read(ch);
         reads.poll().completeExceptionally(new java.io.IOException("no"));
         ch.runPendingTasks();
-        assertEquals(0, pendingAll.get());
+        assertEquals(0, budget.used());
     }
 
     private EmbeddedChannel connect() {
@@ -71,13 +132,15 @@ class ClientBackpressureTest {
                 return CompletableFuture.completedFuture(new OpenFile() {
                     @Override
                     public FileInfo info() {
-                        return new FileInfo(1 << 20, 1);
+                        return new FileInfo(1 << 30, 1);
                     }
 
                     @Override
                     public CompletableFuture<List<ByteBuffer>> readv(List<Range> ranges) {
-                        reads.add(new CompletableFuture<>());
-                        return reads.peekLast();
+                        CompletableFuture<List<ByteBuffer>> f = new CompletableFuture<>();
+                        reads.add(f);
+                        pendingRanges.add(ranges);
+                        return f;
                     }
 
                     @Override
@@ -91,7 +154,7 @@ class ClientBackpressureTest {
                 throw new UnsupportedOperationException();
             }
         };
-        ClientHandler handler = new ClientHandler(backend, Optional.empty(), null, pendingAll);
+        ClientHandler handler = new ClientHandler(backend, Optional.empty(), null, budget);
         handler.setTlsSessionInfo(new TLSSessionInfo(new ServerProtocolFlags(XrootdProtocol.kXR_isServer)));
         handler.setSigningPolicy(new SigningPolicy());
         EmbeddedChannel ch = new EmbeddedChannel(handler) { // xrootd4j needs an IP address
@@ -113,14 +176,32 @@ class ClientBackpressureTest {
         return ch;
     }
 
+    final Deque<List<Range>> pendingRanges = new ArrayDeque<>();
+
     private static void read(EmbeddedChannel ch) {
+        readBytes(ch, READ);
+    }
+
+    private static void readBytes(EmbeddedChannel ch, int bytes) {
         ByteBuf b = Unpooled.buffer().writeShort(2).writeShort(XrootdProtocol.kXR_read).writeInt(0)
-                .writeLong(0).writeInt(1000).writeInt(0);
+                .writeLong(0).writeInt(bytes).writeInt(0);
         ch.writeInbound(new ReadRequest(b));
     }
 
+    /** A vector read of {@code n} elements of {@link #READ} bytes each. */
+    private static void readv(EmbeddedChannel ch, int n) {
+        ByteBuf b = Unpooled.buffer().writeShort(3).writeShort(XrootdProtocol.kXR_readv).writeZero(16)
+                .writeInt(16 * n);
+        for (int i = 0; i < n; i++) {
+            b.writeInt(0).writeInt(READ).writeLong((long) i * READ); // fhandle, length, offset
+        }
+        ch.writeInbound(new ReadVRequest(b));
+    }
+
+    /** Completes the oldest backend read and lets {@code ch} send its reply. */
     private void finishRead(EmbeddedChannel ch) {
-        reads.poll().complete(List.of(ByteBuffer.allocate(1000)));
+        List<Range> ranges = pendingRanges.poll();
+        reads.poll().complete(ranges.stream().map(r -> ByteBuffer.allocate(r.length())).toList());
         ch.runPendingTasks();
     }
 }

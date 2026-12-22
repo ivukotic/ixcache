@@ -15,24 +15,26 @@ import static org.dcache.xrootd.protocol.XrootdProtocol.kXR_readable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
+import java.nio.channels.ClosedChannelException;
 import java.nio.file.NoSuchFileException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.util.ReferenceCountUtil;
-import io.netty.util.internal.PlatformDependent;
 import org.atlasml.ixcache.cache.Range;
 import org.atlasml.ixcache.path.RequestPath;
 import org.atlasml.ixcache.telemetry.Telemetry;
@@ -81,18 +83,14 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
      * requests are read from it, so a slow or greedy client cannot fill memory.
      */
     static final long MAX_PENDING_BYTES = 64L * 1024 * 1024;
-    /**
-     * The same for all connections together: past this, each connection gets only one
-     * request at a time, so that many clients cannot use up direct memory. The other
-     * half is for what origins send, disk writes and the allocator's overhead.
-     */
-    static final long MAX_PENDING_BYTES_ALL = PlatformDependent.maxDirectMemory() / 2;
 
     private final Backend backend;
     private final Optional<String> site;
     private final Telemetry telemetry; // may be null
-    private final AtomicLong pendingAll; // shared by all connections of the server
+    private final ReadBudget budget; // shared by all connections of the server
     private final Map<Integer, Open> files = new HashMap<>();
+    /** Grants of reads still waiting for the budget. */
+    private final Set<CompletableFuture<Void>> waiting = new HashSet<>();
     private int nextHandle;
     private long pendingBytes;
     private ChannelHandlerContext ctx;
@@ -114,11 +112,11 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
         }
     }
 
-    ClientHandler(Backend backend, Optional<String> site, Telemetry telemetry, AtomicLong pendingAll) {
+    ClientHandler(Backend backend, Optional<String> site, Telemetry telemetry, ReadBudget budget) {
         this.backend = backend;
         this.site = site;
         this.telemetry = telemetry;
-        this.pendingAll = pendingAll;
+        this.budget = budget;
     }
 
     @Override
@@ -128,6 +126,13 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        // Reads that have not started never will: their replies could not be sent.
+        for (CompletableFuture<Void> grant : List.copyOf(waiting)) {
+            if (budget.cancel(grant)) {
+                grant.completeExceptionally(new ClosedChannelException());
+            }
+        }
+        waiting.clear();
         for (Open o : files.values()) {
             o.file.close();
             report(o, "disconnected");
@@ -196,8 +201,7 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
         if (r.length() == 0) {
             return new ReadResponse(msg, Unpooled.EMPTY_BUFFER, false);
         }
-        reserve(r.length());
-        reply(msg, o.file.read(List.of(r)), r.length(),
+        read(msg, r.length(), () -> o.file.read(List.of(r)),
                 data -> new ReadResponse(msg, data.get(0), false),
                 err -> {
                     if (err == null) {
@@ -242,33 +246,11 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
             throw new XrootdException(kXR_ArgTooLong, "vector read larger than " + MAX_READ_BYTES);
         }
 
-        List<CompletableFuture<List<ByteBuf>>> parts = new ArrayList<>(byFile.size());
         byFile.forEach((o, idx) -> {
             o.readvOps++;
             o.readvElements += idx.size();
-            parts.add(o.file.read(idx.stream().map(i -> ranges[i]).toList()));
         });
-        // allOf completes once every part has, so a failure can release the parts that succeeded.
-        CompletableFuture<ByteBuf[]> all = CompletableFuture.allOf(parts.toArray(CompletableFuture[]::new))
-                .handle((v, err) -> {
-                    if (err != null) {
-                        parts.stream().filter(p -> !p.isCompletedExceptionally())
-                                .forEach(p -> p.join().forEach(ByteBuf::release));
-                        throw err instanceof CompletionException c ? c : new CompletionException(err);
-                    }
-                    ByteBuf[] data = new ByteBuf[reqs.length];
-                    int part = 0;
-                    for (List<Integer> idx : byFile.values()) {
-                        List<ByteBuf> bufs = parts.get(part++).join();
-                        for (int k = 0; k < idx.size(); k++) {
-                            data[idx.get(k)] = bufs.get(k);
-                        }
-                    }
-                    return data;
-                });
-        long bytes = total;
-        reserve(bytes);
-        reply(msg, all, bytes,
+        read(msg, total, () -> readParts(byFile, ranges, reqs.length),
                 data -> new ReadVResponse(msg, reqs, data, 0, reqs.length, false),
                 err -> {
                     byFile.forEach((o, idx) -> {
@@ -280,6 +262,31 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
                     });
                 });
         return null;
+    }
+
+    /** Reads the elements of a vector read, one backend read per file. */
+    private static CompletableFuture<ByteBuf[]> readParts(Map<Open, List<Integer>> byFile, Range[] ranges,
+            int count) {
+        List<CompletableFuture<List<ByteBuf>>> parts = new ArrayList<>(byFile.size());
+        byFile.forEach((o, idx) -> parts.add(o.file.read(idx.stream().map(i -> ranges[i]).toList())));
+        // allOf completes once every part has, so a failure can release the parts that succeeded.
+        return CompletableFuture.allOf(parts.toArray(CompletableFuture[]::new))
+                .handle((v, err) -> {
+                    if (err != null) {
+                        parts.stream().filter(p -> !p.isCompletedExceptionally())
+                                .forEach(p -> p.join().forEach(ByteBuf::release));
+                        throw err instanceof CompletionException c ? c : new CompletionException(err);
+                    }
+                    ByteBuf[] data = new ByteBuf[count];
+                    int part = 0;
+                    for (List<Integer> idx : byFile.values()) {
+                        List<ByteBuf> bufs = parts.get(part++).join();
+                        for (int k = 0; k < idx.size(); k++) {
+                            data[idx.get(k)] = bufs.get(k);
+                        }
+                    }
+                    return data;
+                });
     }
 
     @Override
@@ -327,51 +334,89 @@ final class ClientHandler extends XrootdProtocolRequestHandler {
     /** Answers {@code msg} on the event loop when {@code f} completes. */
     private <T, R extends XrootdRequest> void reply(R msg, CompletableFuture<T> f,
             Function<T, Object> response) {
-        reply(msg, f, 0, response, err -> { });
+        reply(msg, f, () -> { }, response, err -> { });
     }
 
     /**
      * As above; {@code done} then runs on the event loop with the error, or null on
-     * success. A response not sent because the client has gone is released. The
-     * {@code reserved} bytes are given back once the response is written to the socket.
+     * success. A response not sent because the client has gone is released.
+     * {@code release} runs once the response is written to the socket, or not sent.
      */
-    private <T, R extends XrootdRequest> void reply(R msg, CompletableFuture<T> f, long reserved,
+    private <T, R extends XrootdRequest> void reply(R msg, CompletableFuture<T> f, Runnable release,
             Function<T, Object> response, Consumer<Throwable> done) {
         f.whenComplete((v, err) -> onLoop(() -> {
             done.accept(err);
             if (err != null) {
-                unreserve(reserved);
+                release.run();
                 fail(msg, err);
                 return;
             }
             Object r = response.apply(v);
             if (ctx.channel().isActive()) {
-                respond(ctx, r).addListener(w -> unreserve(reserved));
+                respond(ctx, r).addListener(w -> release.run());
             } else {
                 ReferenceCountUtil.release(r);
-                unreserve(reserved);
+                release.run();
             }
         }));
+    }
+
+    /**
+     * Answers {@code msg} with what {@code read} returns, starting it once the
+     * server-wide budget has room for {@code bytes}. The bytes count against this
+     * connection from now, and against the budget from the start of the read, until
+     * the reply is written.
+     */
+    private <T, R extends XrootdRequest> void read(R msg, long bytes, Supplier<CompletableFuture<T>> read,
+            Function<T, Object> response, Consumer<Throwable> done) {
+        reserve(bytes);
+        CompletableFuture<Void> grant = budget.acquire(bytes);
+        CompletableFuture<T> f;
+        if (grant.isDone()) {
+            f = start(read);
+        } else {
+            waiting.add(grant);
+            f = grant.thenComposeAsync(v -> {
+                waiting.remove(grant);
+                return ctx.channel().isActive() ? start(read)
+                        : CompletableFuture.failedFuture(new ClosedChannelException());
+            }, ctx.executor());
+        }
+        reply(msg, f, () -> {
+            unreserve(bytes);
+            // Not granted when the client went away while the read waited.
+            if (grant.isDone() && !grant.isCompletedExceptionally()) {
+                budget.release(bytes);
+            }
+        }, response, done);
+    }
+
+    private static <T> CompletableFuture<T> start(Supplier<CompletableFuture<T>> read) {
+        try {
+            return read.get();
+        } catch (RuntimeException e) {
+            return CompletableFuture.failedFuture(e);
+        }
     }
 
     /** Counts {@code bytes} of requested reads against this connection, pausing it if needed. */
     private void reserve(long bytes) {
         pendingBytes += bytes;
-        pendingAll.addAndGet(bytes);
         updateAutoRead();
     }
 
     private void unreserve(long bytes) {
         pendingBytes -= bytes;
-        pendingAll.addAndGet(-bytes);
         updateAutoRead();
     }
 
-    /** Reads requests only while few bytes are pending and the outbound buffer has room. */
+    /**
+     * Reads requests only while few bytes are pending and the outbound buffer has
+     * room. Requests read while the server is busy wait in {@link ReadBudget}, holding
+     * no memory.
+     */
     private void updateAutoRead() {
-        // With nothing pending it always reads: nothing else would make it start again.
-        boolean read = ctx.channel().isWritable() && (pendingBytes == 0
-                || (pendingBytes < MAX_PENDING_BYTES && pendingAll.get() < MAX_PENDING_BYTES_ALL));
+        boolean read = ctx.channel().isWritable() && pendingBytes < MAX_PENDING_BYTES;
         if (ctx.channel().config().isAutoRead() != read) {
             ctx.channel().config().setAutoRead(read);
         }
