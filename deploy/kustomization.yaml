@@ -1,12 +1,11 @@
+# Production ixcache deployments, applied by Flux (maniaclab/flux_apps, af/xcache).
+# The ixcache namespace and the xcache-cert-secret SealedSecret are shared by all
+# instances, which run in the same cluster.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-namespace: ixcache
-
 resources:
   - namespace.yaml
-  - deployment.yaml
-
-images:
-  - name: ivukotic/ixcache
-    newTag: latest
+  - xcache-cert-sealed.yaml
+  - AF
+  - MWT2

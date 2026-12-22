@@ -2,7 +2,7 @@
 
 This guide runs ixcache on a single node as systemd services managed by
 [Podman Quadlets](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html).
-It reproduces the Kubernetes deployment in [deploy/deployment.yaml](../deploy/deployment.yaml)
+It reproduces the Kubernetes deployment in [deploy/MWT2/ixc-uc-mwt2.yaml](../deploy/MWT2/ixc-uc-mwt2.yaml)
 without a cluster: the same images, the same three containers, the same
 environment.
 

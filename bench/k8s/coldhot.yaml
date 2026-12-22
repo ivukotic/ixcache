@@ -4,7 +4,7 @@
 # --cold-for skips files ever read through that ixcache instance, so the first
 # read is a miss. Every run reads new files (its own reads are recorded too).
 # --direct needs a grid proxy: the x509 sidecar makes one from the
-# xcache-cert-secret, as in deploy/deployment.yaml (first one takes up to
+# xcache-cert-secret, as in deploy/MWT2/ixc-uc-mwt2.yaml (first one takes up to
 # ~15 minutes). Without --direct the sidecar and its volumes can be removed.
 apiVersion: batch/v1
 kind: Job

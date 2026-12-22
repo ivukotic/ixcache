@@ -1,0 +1,284 @@
+# Single-replica ixcache server on the host network of the xcache=slate01 node.
+# Clients connect to root://<node>:1094//root://origin//path.
+#
+# Prerequisites:
+#   - Service certificate and key in the xcache-cert-secret Secret (keys
+#     usercert, userkey). The x509 sidecar uses them to keep a fresh proxy at
+#     /etc/proxy/x509up in a shared in-memory volume; the server reloads the
+#     file when it changes. It also refreshes the image's IGTF CA certificates
+#     and CRLs and copies /etc/grid-security into a shared volume that ixcache
+#     mounts at /etc/grid-security.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ixc-af-3
+  namespace: ixcache
+  labels:
+    app.kubernetes.io/name: ixc-af-3
+spec:
+  replicas: 1
+  # The data volume is ReadWriteOnce on one node: stop the old pod first.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ixc-af-3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ixc-af-3
+    spec:
+      securityContext:
+        runAsUser: 10940
+        runAsGroup: 10940
+        runAsNonRoot: true
+        # No fsGroup: it makes secret files group-readable (0440), and
+        # voms-proxy-init in the x509 sidecar rejects a key that is not 0400/0600.
+      hostNetwork: true
+      nodeSelector:
+        xcache: xc-af-new-3
+      tolerations:
+        # Schedule even when the node is cordoned.
+        - effect: NoSchedule
+          key: node.kubernetes.io/unschedulable
+          operator: Exists
+        - effect: PreferNoSchedule
+          key: xcache
+          operator: Equal
+          value: "true"
+      restartPolicy: Always
+      # Allow in-flight transfers to finish and metadata to be flushed.
+      terminationGracePeriodSeconds: 120
+      # Native sidecar (Kubernetes 1.29+): keeps the proxy fresh for the pod's
+      # lifetime; ixcache starts only after the first proxy has been written.
+      initContainers:
+        - name: x509
+          restartPolicy: Always
+          # The updater needs root: fetch-crl writes the image's CA directory, and
+          # the proxy is chowned to xrootd (10940, the pod's user) for ixcache.
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+          command:
+            - /usr/local/sbin/run_x509_updater.sh
+          image: harbor.tempest.uchicago.edu/docker.io/ivukotic/atlas-xcache-heartbeats:2026.12.17
+          imagePullPolicy: Always
+          startupProbe:
+            exec:
+              command:
+                [
+                  sh,
+                  -c,
+                  "test -d /etc/CA/certificates && test -s /etc/proxy/x509up",
+                ]
+            # The proxy appears only after fetch-crl, which first sleeps up to
+            # 6 minutes (-r 360) and then takes a few minutes to download: allow 15.
+            periodSeconds: 5
+            failureThreshold: 180
+          resources:
+            limits:
+              memory: 2Gi
+              cpu: 500m
+            requests:
+              cpu: 100m
+              memory: 512M
+              ephemeral-storage: 600M
+          volumeMounts:
+            - mountPath: /etc/proxy/
+              name: x509-data
+            - mountPath: /etc/grid-certs/
+              name: x509-certs-volume
+              readOnly: true
+            - mountPath: /etc/CA
+              name: grid-security
+
+      containers:
+        - name: ixcache
+          image: ivukotic/ixcache:latest
+          imagePullPolicy: Always
+          ports:
+            - name: xrootd
+              containerPort: 1094
+              protocol: TCP
+            - name: health
+              containerPort: 8092
+              protocol: TCP
+          env:
+            # The standard XRootD port (ixcache's default is 1092).
+            - name: IXCACHE_PORT
+              value: "1094"
+            # One UDP JSON record per closed file (schema v1), labelled with
+            # IXCACHE_SITE and IXCACHE_INSTANCE.
+            - name: IXCACHE_TELEMETRY
+              value: ixcache.atlas-ml.org:1095
+            - name: IXCACHE_HEALTH_PORT
+              value: "8092"
+            # VPS heartbeat, sent (at most once a minute) when the readiness probe
+            # passes. size is the cache disks' total capacity in KB.
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: IXCACHE_HEARTBEAT_URL
+              value: https://vps.cern.ch/liveness
+            - name: IXCACHE_SITE
+              value: AF_200
+            - name: IXCACHE_INSTANCE
+              value: xc-af-new-3
+            - name: IXCACHE_ADDRESS
+              value: $(HOST_IP):1094
+            # One directory per disk (comma-separated), each a subdirectory so
+            # nothing else on the disk is counted or touched. Each directory's size
+            # defaults to its file system; IXCACHE_CACHE_SIZE overrides it per
+            # directory. New files are spread by free space.
+            - name: IXCACHE_CACHE_DIR
+              value: "/data-1/ixcache,/data-2/ixcache,/data-3/ixcache"
+            - name: X509_USER_PROXY
+              value: /etc/proxy/x509up
+            - name: X509_CERT_DIR
+              value: /etc/grid-security/certificates
+            # No client authentication, like the native XCaches. For "gsi", also
+            # mount a host certificate for this node and set IXCACHE_HOSTCERT and
+            # IXCACHE_HOSTKEY to its files (the robot certificate will not do:
+            # clients require the server certificate to match the host name).
+            - name: IXCACHE_AUTH
+              value: none
+            # The memory limit covers heap, direct buffers (Netty, NIO) and the page
+            # cache of writes to the cache disks: 16Gi heap + 8Gi direct leaves room.
+            # NativeMemoryTracking is for diagnosis (jcmd 1 VM.native_memory summary);
+            # drop it once memory use is understood.
+            - name: JDK_JAVA_OPTIONS
+              value: "-Xms8g -Xmx32g -XX:MaxDirectMemorySize=16g -Djdk.nio.maxCachedBufferSize=1048576 -XX:+UseZGC -XX:+ExitOnOutOfMemoryError"
+          resources:
+            requests:
+              cpu: "10"
+              memory: 64Gi
+            limits:
+              memory: 256Gi
+              cpu: "30"
+          # /healthz: XRootD port open and network threads responsive.
+          # /readyz: also a writable cache disk, a valid service proxy and CA
+          # certificates; passing it sends the VPS heartbeat when one is due.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - mountPath: /data-1
+              name: xcache-data-1
+            - mountPath: /data-2
+              name: xcache-data-2
+            - mountPath: /data-3
+              name: xcache-data-3
+            - name: x509-data
+              mountPath: /etc/proxy
+              readOnly: true
+            - name: grid-security
+              mountPath: /etc/grid-security
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+
+        # Rucio heartbeat, as on the native XCaches: every FREQUENCY seconds it
+        # asks ixcache for its site name (xrdfs query config sitename) and, if it
+        # matches XC_RESOURCENAME, posts a heartbeat to Rucio as the xcache account
+        # (token from the shared proxy). size is the df total of /xcache/data_*.
+        # Runs as root: rucio writes its token under /opt/rucio/etc.
+        - name: heartbeats
+          image: harbor.tempest.uchicago.edu/docker.io/ivukotic/atlas-xcache-heartbeats:2026.12.17
+          imagePullPolicy: Always
+          command:
+            - /usr/local/sbin/run_heartbeats.sh
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+          env:
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: XC_RESOURCENAME
+              value: AF_200
+            - name: XC_INSTANCE
+              value: xc-af-new-3
+            - name: ADDRESS
+              value: $(HOST_IP):1094
+            - name: FREQUENCY
+              value: "60"
+          resources:
+            limits:
+              cpu: 500m
+              memory: 512M
+            requests:
+              cpu: 500m
+              memory: 512M
+              ephemeral-storage: 600Mi
+          volumeMounts:
+            - mountPath: /etc/proxy/
+              name: x509-data
+              readOnly: true
+            - mountPath: /etc/grid-certs/
+              name: x509-certs-volume
+              readOnly: true
+            - mountPath: /xcache/data_1
+              name: xcache-data-1
+              readOnly: true
+            - mountPath: /xcache/data_2
+              name: xcache-data-2
+              readOnly: true
+            - mountPath: /xcache/data_3
+              name: xcache-data-3
+              readOnly: true
+      volumes:
+        # CA certificates and CRLs, filled and refreshed by the x509 sidecar.
+        - name: grid-security
+          emptyDir:
+            sizeLimit: 200Mi
+        - name: tmp
+          emptyDir: {}
+
+        - name: x509-data
+          emptyDir:
+            medium: Memory
+            sizeLimit: 10Mi
+        - name: x509-certs-volume
+          secret:
+            defaultMode: 420
+            items:
+              - key: userkey
+                mode: 256
+                path: userkey.pem
+              - key: usercert
+                path: usercert.pem
+            secretName: xcache-cert-secret
+        - hostPath:
+            path: /xcache/1
+          name: xcache-data-1
+        - hostPath:
+            path: /xcache/2
+          name: xcache-data-2
+        - hostPath:
+            path: /xcache/3
+          name: xcache-data-3

@@ -1,0 +1,11 @@
+# Production ixcache instances at the UChicago Analysis Facility (site AF_200),
+# one per xcache=xc-af-new-N node. The namespace and xcache-cert-secret come from
+# ../kustomization.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ixc-af-1.yaml
+  - ixc-af-2.yaml
+  - ixc-af-3.yaml
+  - ixc-af-4.yaml

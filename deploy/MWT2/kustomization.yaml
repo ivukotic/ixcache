@@ -1,0 +1,7 @@
+# Production ixcache instance for MWT2 (xcache-uc-1, on the xcache=slate01 node).
+# The namespace and xcache-cert-secret come from ../kustomization.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ixc-uc-mwt2.yaml

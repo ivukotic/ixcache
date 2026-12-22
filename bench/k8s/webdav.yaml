@@ -3,7 +3,7 @@
 # bench/k8s/launch.sh webdav; see docs/benchmarking.md.
 #
 # The x509 sidecar makes the grid proxy from the xcache-cert-secret, as in
-# deploy/deployment.yaml (the first one takes up to ~15 minutes).
+# deploy/MWT2/ixc-uc-mwt2.yaml (the first one takes up to ~15 minutes).
 apiVersion: batch/v1
 kind: Job
 metadata:
